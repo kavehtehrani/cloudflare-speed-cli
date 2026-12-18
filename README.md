@@ -128,6 +128,17 @@ Text output mode:
 cloudflare-speed-cli --text
 ```
 
+On Linux and macOS, split six workers across three network interfaces:
+
+```bash
+cloudflare-speed-cli --text --interface en9,en12,en0 --concurrency 6
+```
+
+Each interface gets two workers during download and two during upload.
+The test reports one combined speed for each direction. Latency probes,
+diagnostics, and network information use the first interface.
+Set `--concurrency` to at least the number of interfaces.
+
 To see all options:
 
 ```bash

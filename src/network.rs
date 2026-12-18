@@ -66,7 +66,7 @@ pub struct NetworkInfo {
 /// Gather network interface information based on CLI arguments
 pub fn gather_network_info(args: &Cli) -> NetworkInfo {
     // Determine the interface: explicit --interface, reverse-lookup from --source, or auto-detect
-    let resolved_iface = args.interface.clone().or_else(|| {
+    let resolved_iface = args.interface.first().cloned().or_else(|| {
         args.source
             .as_ref()
             .and_then(|ip| crate::engine::network_bind::get_interface_for_ip(ip))

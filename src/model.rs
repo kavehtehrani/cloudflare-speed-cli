@@ -44,6 +44,8 @@ pub struct RunConfig {
     pub user_agent: String,
     pub experimental: bool,
     pub interface: Option<String>,
+    #[serde(skip)]
+    pub additional_interfaces: Vec<String>,
     pub source_ip: Option<String>,
     #[serde(skip)]
     pub resolved_bind_ip: Option<IpAddr>,

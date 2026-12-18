@@ -101,8 +101,7 @@ pub async fn run_download_with_loaded_latency(
     let errors = Arc::new(AtomicU64::new(0));
 
     let mut handles = Vec::new();
-    for _ in 0..cfg.concurrency {
-        let http = client.http.clone();
+    for http in client.worker_clients(cfg.concurrency).cloned() {
         let base_url = client.down_url();
         let meas_id = client.meas_id.clone();
         let mut bytes_per_req = cfg.download_bytes_per_req;
@@ -282,8 +281,7 @@ pub async fn run_upload_with_loaded_latency(
     let errors = Arc::new(AtomicU64::new(0));
 
     let mut handles = Vec::new();
-    for _ in 0..cfg.concurrency {
-        let http = client.http.clone();
+    for http in client.worker_clients(cfg.concurrency).cloned() {
         let mut url = client.up_url();
         url.query_pairs_mut().append_pair("measId", &client.meas_id);
         let stop2 = stop.clone();

@@ -77,14 +77,12 @@ pub struct Cli {
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub auto_save: bool,
 
-    /// Bind all test traffic to a specific network interface (e.g. ens18, eth0).
-    /// On Linux/macOS this uses device binding (SO_BINDTODEVICE / IP_BOUND_IF),
-    /// so both IPv4 and IPv6 destinations stay reachable. On platforms without
-    /// device binding (Windows, the BSDs) it instead binds one of the
-    /// interface's source IPs — a single address family, preferring IPv6; pass
-    /// -4 / -6 to pick the family.
-    #[arg(long)]
-    pub interface: Option<String>,
+    /// Bind to one interface. On Linux and macOS, list interfaces separated
+    /// by commas (en9,en12,en0) to split download and upload workers.
+    /// Other tests use the first interface. Windows and BSD bind one source
+    /// address, preferring IPv6 unless -4 selects IPv4.
+    #[arg(long, value_delimiter = ',')]
+    pub interface: Vec<String>,
 
     /// Bind all test traffic to a specific source IP address (e.g. 192.168.10.5).
     /// Constrains the test to that address's family (IPv4 or IPv6). Mutually
@@ -219,6 +217,26 @@ pub fn build_config(args: &Cli) -> Result<RunConfig> {
     // validated up front. `None` = unrestricted.
     let family = network_bind::resolve_ip_family(args.ipv4_only, args.ipv6_only, None)?;
 
+    if args.interface.len() > 1 {
+        anyhow::ensure!(
+            network_bind::device_binding_supported(),
+            "Multiple interfaces require Linux or macOS"
+        );
+        anyhow::ensure!(
+            args.concurrency >= args.interface.len(),
+            "Set --concurrency to at least {} to use every interface",
+            args.interface.len()
+        );
+    }
+    for iface in &args.interface {
+        anyhow::ensure!(!iface.is_empty(), "Provide a name for each interface");
+        anyhow::ensure!(
+            network_bind::interface_exists(iface),
+            "Interface '{}' not found or has no addresses",
+            iface
+        );
+    }
+
     // Bind resolution (--source and --interface are mutually exclusive at the
     // CLI). --source pins a specific local IP. --interface uses device binding
     // (SO_BINDTODEVICE / IP_BOUND_IF) where available, which keeps the run
@@ -231,13 +249,7 @@ pub fn build_config(args: &Cli) -> Result<RunConfig> {
     // screen, where stray stderr writes corrupt the display.
     let resolved_bind_ip = if let Some(src) = args.source.as_deref() {
         Some(src.parse().context("Invalid source IP address format")?)
-    } else if let Some(iface) = args.interface.as_deref() {
-        if !network_bind::interface_exists(iface) {
-            return Err(anyhow::anyhow!(
-                "Interface '{}' not found or has no addresses",
-                iface
-            ));
-        }
+    } else if let Some(iface) = args.interface.first() {
         if network_bind::device_binding_supported() {
             None
         } else {
@@ -273,7 +285,8 @@ pub fn build_config(args: &Cli) -> Result<RunConfig> {
         probe_timeout_ms: args.probe_timeout_ms,
         user_agent: format!("cloudflare-speed-cli/{}", env!("CARGO_PKG_VERSION")),
         experimental: args.experimental,
-        interface: args.interface.clone(),
+        interface: args.interface.first().cloned(),
+        additional_interfaces: args.interface.iter().skip(1).cloned().collect(),
         source_ip: args.source.clone(),
         resolved_bind_ip,
         proxy: args.proxy.clone(),
@@ -296,6 +309,12 @@ pub fn build_config(args: &Cli) -> Result<RunConfig> {
 pub fn bind_notice(cfg: &RunConfig) -> Option<String> {
     // --source and --interface are mutually exclusive, so at most one applies.
     match (cfg.interface.as_deref(), cfg.resolved_bind_ip) {
+        (Some(first), None) if !cfg.additional_interfaces.is_empty() => Some(format!(
+            "Download and upload interfaces: {}, {}. Other tests use {}.",
+            first,
+            cfg.additional_interfaces.join(", "),
+            first
+        )),
         // Device binding: no pinned IP, the OS sources per family.
         (Some(iface), None) => Some(format!(
             "Binding sockets to interface {} (device binding; dual-stack preserved)",
@@ -498,4 +517,40 @@ fn handle_exports(args: &Cli, result: &crate::model::RunResult) -> Result<()> {
         crate::storage::export_csv(p, result)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_interfaces_in_order_and_rejects_source() {
+        let args = ["speed", "--interface", "en9,en12,en0"];
+        assert_eq!(Cli::parse_from(args).interface, ["en9", "en12", "en0"]);
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--source", "127.0.0.1"])).is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn validates_later_interfaces_and_worker_count() {
+        let first = if cfg!(target_os = "linux") {
+            "lo"
+        } else {
+            "lo0"
+        };
+        let mut args = Cli::parse_from([
+            "speed",
+            "--interface",
+            &format!("{first},missing_iface_xyz"),
+        ]);
+        assert!(build_config(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("missing_iface_xyz"));
+        args.concurrency = 1;
+        assert!(build_config(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("--concurrency"));
+    }
 }
