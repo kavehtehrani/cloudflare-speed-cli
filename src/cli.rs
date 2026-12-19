@@ -79,9 +79,11 @@ pub struct Cli {
 
     /// Bind to one interface. On Linux and macOS, list interfaces separated
     /// by commas (en9,en12,en0) to split download and upload workers.
+    /// An exact interface name takes precedence over a list. Repeat
+    /// --interface to select separate interfaces in that case.
     /// Other tests use the first interface. Windows and BSD bind one source
     /// address, preferring IPv6 unless -4 selects IPv4.
-    #[arg(long, value_delimiter = ',')]
+    #[arg(long)]
     pub interface: Vec<String>,
 
     /// Bind all test traffic to a specific source IP address (e.g. 192.168.10.5).
@@ -144,7 +146,23 @@ pub struct Cli {
     pub export_all_csv: Option<std::path::PathBuf>,
 }
 
+impl Cli {
+    fn resolve_interfaces(mut self, exists: impl Fn(&str) -> bool) -> Self {
+        let mut names = Vec::new();
+        for value in self.interface {
+            if value.contains(',') && !exists(&value) {
+                names.extend(value.split(',').map(str::to_owned));
+            } else {
+                names.push(value);
+            }
+        }
+        self.interface = names;
+        self
+    }
+}
+
 pub async fn run(args: Cli) -> Result<()> {
+    let args = args.resolve_interfaces(crate::engine::network_bind::interface_exists);
     if let Some(p) = args.export_all_csv.as_deref() {
         let (all, skipped) = crate::storage::load_all_with_skipped()?;
         crate::storage::export_all_csv(p, &all)?;
@@ -528,12 +546,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exact_interface_name_takes_precedence_over_a_comma_list() {
+        let exists = |name: &str| matches!(name, "wan,backup" | "wan" | "backup");
+        let literal =
+            Cli::parse_from(["speed", "--interface", "wan,backup"]).resolve_interfaces(exists);
+        assert_eq!(literal.interface, ["wan,backup"]);
+
+        let separate = Cli::parse_from(["speed", "--interface", "wan", "--interface", "backup"])
+            .resolve_interfaces(exists);
+        assert_eq!(separate.interface, ["wan", "backup"]);
+    }
+
+    #[test]
     fn rejects_repeated_interfaces() {
         for args in [
             vec!["speed", "--interface", "en0,en1,en0"],
             vec!["speed", "--interface", "en0", "--interface", "en0"],
         ] {
-            let err = build_config(&Cli::parse_from(args)).unwrap_err();
+            let args = Cli::parse_from(args).resolve_interfaces(|_| false);
+            let err = build_config(&args).unwrap_err();
             assert_eq!(err.to_string(), "Specify interface 'en0' only once");
         }
     }
@@ -541,7 +572,8 @@ mod tests {
     #[test]
     fn parses_interfaces_in_order_and_rejects_source() {
         let args = ["speed", "--interface", "en9,en12,en0"];
-        assert_eq!(Cli::parse_from(args).interface, ["en9", "en12", "en0"]);
+        let parsed = Cli::parse_from(args).resolve_interfaces(|_| false);
+        assert_eq!(parsed.interface, ["en9", "en12", "en0"]);
         assert!(Cli::try_parse_from(args.into_iter().chain(["--source", "127.0.0.1"])).is_err());
     }
 
@@ -557,7 +589,8 @@ mod tests {
             "speed",
             "--interface",
             &format!("{first},missing_iface_xyz"),
-        ]);
+        ])
+        .resolve_interfaces(crate::engine::network_bind::interface_exists);
         assert!(build_config(&args)
             .unwrap_err()
             .to_string()
