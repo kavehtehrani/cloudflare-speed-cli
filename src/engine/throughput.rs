@@ -131,19 +131,31 @@ impl TransferCounters {
     fn sample(&mut self, elapsed: Duration) -> (u64, f64, Vec<f64>) {
         let seconds = elapsed.as_secs_f64().max(1e-9);
         let mut total = 0;
-        let mut delta = 0;
+        let mut previous_total = 0;
+        let mut increases = 0;
+        let mut averages = Vec::new();
         self.ticks += 1;
         let multi = self.interfaces.len() > 1;
-        let mut averages = Vec::new();
         for counter in &mut self.interfaces {
             let bytes = counter.bytes.load(Ordering::Relaxed);
-            let change = bytes.saturating_sub(counter.previous);
-            counter.previous = bytes;
             total += bytes;
-            delta += change;
+            previous_total += counter.previous;
             if multi {
-                counter.sum_mbps += change as f64 / seconds * 8.0 / 1_000_000.0;
-                averages.push(counter.sum_mbps / self.ticks as f64);
+                let change = bytes.saturating_sub(counter.previous);
+                increases += change;
+                averages.push(change as f64);
+            }
+            counter.previous = bytes;
+        }
+
+        // Apply upload rollbacks before clamping the combined change to zero.
+        let delta = total.saturating_sub(previous_total);
+        if multi {
+            // Divide the net increase among advancing interfaces in proportion to their bytes.
+            let share = delta as f64 / increases.max(1) as f64;
+            for (counter, value) in self.interfaces.iter_mut().zip(&mut averages) {
+                counter.sum_mbps += *value * share / seconds * 8.0 / 1_000_000.0;
+                *value = counter.sum_mbps / self.ticks as f64;
             }
         }
         (total, delta as f64 / seconds, averages)
@@ -598,6 +610,28 @@ mod tests {
         let (_, rate, averages) = counters.sample(Duration::from_millis(500));
         assert_eq!(rate, 250_000.0);
         assert_eq!(averages, [2.5, 2.0]);
+    }
+
+    #[test]
+    fn failed_upload_matches_shared_counter_across_interfaces() {
+        for (sent, expected_rate) in [(375_000, 125_000.0), (250_000, 0.0), (125_000, 0.0)] {
+            let mut shared = TransferCounters::new(1);
+            let mut split = TransferCounters::new(2);
+            let interval = Duration::from_secs(1);
+            for counters in [&mut shared, &mut split] {
+                counters.worker(0).fetch_add(250_000, Ordering::Relaxed);
+                counters.sample(interval);
+                // The first request fails after sampling while the second worker uploads.
+                counters.worker(0).fetch_sub(250_000, Ordering::Relaxed);
+                counters.worker(1).fetch_add(sent, Ordering::Relaxed);
+            }
+
+            let (total, rate, _) = shared.sample(interval);
+            assert_eq!((total, rate), (sent, expected_rate));
+            let (bytes, combined, averages) = split.sample(interval);
+            assert_eq!((bytes, combined), (total, rate));
+            assert_eq!(averages.iter().sum::<f64>(), (2.0 + rate * 8e-6) / 2.0);
+        }
     }
 
     #[test]
