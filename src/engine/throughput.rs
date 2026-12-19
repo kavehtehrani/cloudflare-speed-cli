@@ -82,6 +82,40 @@ fn steady_state_view<'a>(
     Some((b_end.saturating_sub(b_start), window, steady))
 }
 
+async fn finish_workers(
+    handles: Vec<tokio::task::JoinHandle<bool>>,
+    cfg: &RunConfig,
+    phase: Phase,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let results = futures::future::join_all(handles).await;
+    if cfg.additional_interfaces.is_empty() || cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+
+    let interfaces: Vec<_> = cfg
+        .interface
+        .iter()
+        .chain(&cfg.additional_interfaces)
+        .collect();
+    let mut active = vec![false; interfaces.len()];
+    for (index, result) in results.into_iter().enumerate() {
+        // Workers cycle through interfaces in the order that we spawn them.
+        active[index % interfaces.len()] |= result.context("Throughput worker failed")?;
+    }
+    let missing: Vec<_> = interfaces
+        .into_iter()
+        .zip(active)
+        .filter_map(|(name, used)| (!used).then_some(name.as_str()))
+        .collect();
+    anyhow::ensure!(
+        missing.is_empty(),
+        "{phase:?} failed. Zero bytes transferred on {}",
+        missing.join(", ")
+    );
+    Ok(())
+}
+
 pub async fn run_download_with_loaded_latency(
     client: &CloudflareClient,
     cfg: &RunConfig,
@@ -101,7 +135,8 @@ pub async fn run_download_with_loaded_latency(
     let errors = Arc::new(AtomicU64::new(0));
 
     let mut handles = Vec::new();
-    for http in client.worker_clients(cfg.concurrency).cloned() {
+    for client_http in client.worker_clients(cfg.concurrency) {
+        let http = client_http.clone();
         let base_url = client.down_url();
         let meas_id = client.meas_id.clone();
         let mut bytes_per_req = cfg.download_bytes_per_req;
@@ -112,6 +147,7 @@ pub async fn run_download_with_loaded_latency(
         let ev_dl = event_tx.clone();
 
         handles.push(tokio::spawn(async move {
+            let mut transferred = false;
             while !stop2.load(Ordering::Relaxed) {
                 // Paused means paused: stop pulling bytes so the link is
                 // actually idle, not just unsampled.
@@ -156,12 +192,14 @@ pub async fn run_download_with_loaded_latency(
                 let mut stream = resp.bytes_stream();
                 while let Some(chunk) = stream.next().await {
                     let Ok(b) = chunk else { break };
+                    transferred |= !b.is_empty() && !stop2.load(Ordering::Relaxed);
                     total2.fetch_add(b.len() as u64, Ordering::Relaxed);
                     if stop2.load(Ordering::Relaxed) || paused_w.load(Ordering::Relaxed) {
                         break;
                     }
                 }
             }
+            transferred
         }));
     }
 
@@ -231,9 +269,7 @@ pub async fn run_download_with_loaded_latency(
     }
 
     stop.store(true, Ordering::Relaxed);
-    for h in handles {
-        let _ = h.await;
-    }
+    let workers = finish_workers(handles, cfg, Phase::Download, &cancel).await;
 
     let duration = active;
     let bytes_total = total.load(Ordering::Relaxed);
@@ -259,6 +295,7 @@ pub async fn run_download_with_loaded_latency(
     // Ensure the latency probe task has completed
     let _ = lat_handle.await;
 
+    workers?;
     Ok((dl, loaded_latency))
 }
 
@@ -281,7 +318,8 @@ pub async fn run_upload_with_loaded_latency(
     let errors = Arc::new(AtomicU64::new(0));
 
     let mut handles = Vec::new();
-    for http in client.worker_clients(cfg.concurrency).cloned() {
+    for client_http in client.worker_clients(cfg.concurrency) {
+        let http = client_http.clone();
         let mut url = client.up_url();
         url.query_pairs_mut().append_pair("measId", &client.meas_id);
         let stop2 = stop.clone();
@@ -289,8 +327,10 @@ pub async fn run_upload_with_loaded_latency(
         let errors2 = errors.clone();
         let paused_w = paused.clone();
         let bytes_per_req = cfg.upload_bytes_per_req;
+        let multi_interface = !cfg.additional_interfaces.is_empty();
 
         handles.push(tokio::spawn(async move {
+            let mut transferred = false;
             while !stop2.load(Ordering::Relaxed) {
                 // Paused means paused: stop pushing bytes so the link is
                 // actually idle, not just unsampled.
@@ -349,11 +389,14 @@ pub async fn run_upload_with_loaded_latency(
                         Ok::<_, reqwest::Error>(true)
                     } => {
                         match res {
-                            Ok(true) => {}
+                            Ok(true) => transferred |= counted.load(Ordering::Relaxed) > 0,
                             _ => {
                                 let rolled_back = counted.load(Ordering::Relaxed);
                                 total2.fetch_sub(rolled_back, Ordering::Relaxed);
                                 errors2.fetch_add(1, Ordering::Relaxed);
+                                if multi_interface {
+                                    tokio::time::sleep(crate::constants::WORKER_ERROR_BACKOFF).await;
+                                }
                             }
                         }
                     }
@@ -364,6 +407,7 @@ pub async fn run_upload_with_loaded_latency(
                     }
                 }
             }
+            transferred
         }));
     }
 
@@ -441,9 +485,7 @@ pub async fn run_upload_with_loaded_latency(
         .ok();
 
     stop.store(true, Ordering::Relaxed);
-    for h in handles {
-        let _ = h.await;
-    }
+    let workers = finish_workers(handles, cfg, Phase::Upload, &cancel).await;
 
     let duration = active;
     let bytes_total = total.load(Ordering::Relaxed);
@@ -469,6 +511,7 @@ pub async fn run_upload_with_loaded_latency(
     // Ensure the latency probe task has completed
     let _ = lat_handle.await;
 
+    workers?;
     Ok((up, loaded_latency))
 }
 
@@ -479,6 +522,89 @@ mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn checks_each_interface_across_workers_without_changing_single_interface_runs() {
+        let mut cfg = crate::cli::build_config(&crate::cli::Cli::parse_from(["speed"])).unwrap();
+        cfg.interface = Some("first".into());
+        let cancel = AtomicBool::new(false);
+        let workers = |results: &[bool]| {
+            results
+                .iter()
+                .copied()
+                .map(|used| tokio::spawn(async move { used }))
+                .collect()
+        };
+        finish_workers(workers(&[false]), &cfg, Phase::Download, &cancel)
+            .await
+            .unwrap();
+
+        cfg.additional_interfaces.push("second".into());
+        finish_workers(
+            workers(&[false, true, true]),
+            &cfg,
+            Phase::Download,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let error = finish_workers(workers(&[true, false, true]), &cfg, Phase::Upload, &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Upload failed. Zero bytes transferred on second"
+        );
+        cancel.store(true, Ordering::Relaxed);
+        finish_workers(workers(&[false, false]), &cfg, Phase::Upload, &cancel)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_interfaces_reject_both_phases_and_limit_upload_retries() {
+        // Reqwest rejects this scheme before opening a socket.
+        let args =
+            crate::cli::Cli::parse_from(["speed", "--base-url", "file:///", "--concurrency", "2"]);
+        let mut cfg = crate::cli::build_config(&args).unwrap();
+        cfg.interface = Some("first".into());
+        cfg.additional_interfaces.push("second".into());
+        cfg.download_duration = THROUGHPUT_SAMPLE_INTERVAL;
+        cfg.upload_duration = THROUGHPUT_SAMPLE_INTERVAL;
+        let client = CloudflareClient::new(&cfg, None).await.unwrap();
+        let (events, mut receiver) = mpsc::channel(64);
+        let paused = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let download = run_download_with_loaded_latency(
+            &client,
+            &cfg,
+            &events,
+            paused.clone(),
+            cancel.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            download.to_string(),
+            "Download failed. Zero bytes transferred on first, second"
+        );
+        let upload = run_upload_with_loaded_latency(&client, &cfg, &events, paused, cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            upload.to_string(),
+            "Upload failed. Zero bytes transferred on first, second"
+        );
+        let mut failures = None;
+        while let Ok(event) = receiver.try_recv() {
+            if let TestEvent::Info { message } = event {
+                if message.starts_with("Upload:") {
+                    failures = Some(message);
+                }
+            }
+        }
+        assert_eq!(failures.as_deref(), Some("Upload: 4 request(s) failed"));
+    }
 
     fn read_upload_request(reader: &mut BufReader<TcpStream>) -> std::io::Result<Option<bool>> {
         let mut line = String::new();

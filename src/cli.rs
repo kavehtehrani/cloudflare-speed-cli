@@ -218,6 +218,10 @@ pub fn build_config(args: &Cli) -> Result<RunConfig> {
     let family = network_bind::resolve_ip_family(args.ipv4_only, args.ipv6_only, None)?;
 
     if args.interface.len() > 1 {
+        let mut seen = std::collections::HashSet::new();
+        for iface in &args.interface {
+            anyhow::ensure!(seen.insert(iface), "Specify interface '{iface}' only once");
+        }
         anyhow::ensure!(
             network_bind::device_binding_supported(),
             "Multiple interfaces require Linux or macOS"
@@ -522,6 +526,17 @@ fn handle_exports(args: &Cli, result: &crate::model::RunResult) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_repeated_interfaces() {
+        for args in [
+            vec!["speed", "--interface", "en0,en1,en0"],
+            vec!["speed", "--interface", "en0", "--interface", "en0"],
+        ] {
+            let err = build_config(&Cli::parse_from(args)).unwrap_err();
+            assert_eq!(err.to_string(), "Specify interface 'en0' only once");
+        }
+    }
 
     #[test]
     fn parses_interfaces_in_order_and_rejects_source() {
