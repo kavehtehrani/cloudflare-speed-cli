@@ -17,11 +17,12 @@ use super::super::state::{push_wrapped_status_kv, UiState, REDACTED_PLACEHOLDER}
 use super::{external_ip_for_family, max_y, quality_label_color, redact_log_line, show_or_redact};
 
 pub fn draw_dashboard_full(area: Rect, f: &mut Frame, state: &UiState) {
+    let (combined_down, combined_up) = super::interfaces::averages(state);
     let main = Layout::default()
         .direction(Direction::Vertical)
         .constraints(
             [
-                Constraint::Length(13), // Throughput charts row with metrics (side-by-side)
+                Constraint::Length(13 + super::interfaces::height(state)),
                 Constraint::Length(10), // Latency box plots with metrics below (idle + loaded DL + loaded UL)
                 Constraint::Length(3),  // Packet loss (UDP) row
                 Constraint::Min(0),     // Network Information + Keyboard Shortcuts (side-by-side)
@@ -35,7 +36,7 @@ pub fn draw_dashboard_full(area: Rect, f: &mut Frame, state: &UiState) {
     let thr_row = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)].as_ref())
-        .split(main[0]);
+        .split(super::interfaces::draw_below(main[0], f, state));
 
     // Download throughput chart (left) - only show when download phase has data
     if state.throughput.dl_phase_start.is_some() && !state.throughput.dl_points.is_empty() {
@@ -66,8 +67,8 @@ pub fn draw_dashboard_full(area: Rect, f: &mut Frame, state: &UiState) {
         let dl_values: Vec<f64> = state.throughput.dl_points.iter().map(|(_, y)| *y).collect();
         let dl_metrics = crate::metrics::compute_sample_metrics(&dl_values);
         // Use the computed mean from metrics for the title to match what's shown below
-        let dl_avg = dl_metrics
-            .map(|m| m.mean)
+        let dl_avg = combined_down
+            .or_else(|| dl_metrics.map(|m| m.mean))
             .unwrap_or(state.throughput.dl_avg_mbps);
         let dl_title = Line::from(vec![
             Span::raw("Download (inst "),
@@ -102,7 +103,10 @@ pub fn draw_dashboard_full(area: Rect, f: &mut Frame, state: &UiState) {
                     ),
                     Span::raw(" / avg "),
                     Span::styled(
-                        format!("{:.0}", state.throughput.dl_avg_mbps),
+                        format!(
+                            "{:.0}",
+                            combined_down.unwrap_or(state.throughput.dl_avg_mbps)
+                        ),
                         Style::default().fg(Color::Green),
                     ),
                     Span::raw(" Mbps)"),
@@ -140,8 +144,8 @@ pub fn draw_dashboard_full(area: Rect, f: &mut Frame, state: &UiState) {
         let ul_values: Vec<f64> = state.throughput.ul_points.iter().map(|(_, y)| *y).collect();
         let ul_metrics = crate::metrics::compute_sample_metrics(&ul_values);
         // Use the computed mean from metrics for the title to match what's shown below
-        let ul_avg = ul_metrics
-            .map(|m| m.mean)
+        let ul_avg = combined_up
+            .or_else(|| ul_metrics.map(|m| m.mean))
             .unwrap_or(state.throughput.ul_avg_mbps);
         let ul_title = Line::from(vec![
             Span::raw("Upload (inst "),
@@ -176,7 +180,7 @@ pub fn draw_dashboard_full(area: Rect, f: &mut Frame, state: &UiState) {
                     ),
                     Span::raw(" / avg "),
                     Span::styled(
-                        format!("{:.0}", state.throughput.ul_avg_mbps),
+                        format!("{:.0}", combined_up.unwrap_or(state.throughput.ul_avg_mbps)),
                         Style::default().fg(Color::Cyan),
                     ),
                     Span::raw(" Mbps)"),
@@ -565,6 +569,8 @@ pub fn draw_dashboard_full(area: Rect, f: &mut Frame, state: &UiState) {
         ]),
     ];
 
+    super::interfaces::network_lines(&mut network_lines, state);
+
     // Only show Certificate line if a certificate is set
     if let Some(ref cert_filename) = state.network.certificate_filename {
         network_lines.push(Line::from(vec![
@@ -919,13 +925,13 @@ pub fn draw_dashboard_full(area: Rect, f: &mut Frame, state: &UiState) {
         } else {
             status_lines.push(Line::from(vec![
                 Span::styled("Info: ", Style::default().fg(Color::Gray)),
-                Span::raw(state.info.clone()),
+                Span::raw(super::interfaces::status(state)),
             ]));
         }
     } else {
         status_lines.push(Line::from(vec![
             Span::styled("Info: ", Style::default().fg(Color::Gray)),
-            Span::raw(state.info.clone()),
+            Span::raw(super::interfaces::status(state)),
         ]));
     }
 

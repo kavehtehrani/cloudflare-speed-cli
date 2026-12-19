@@ -46,6 +46,8 @@ pub struct RunConfig {
     pub interface: Option<String>,
     #[serde(skip)]
     pub additional_interfaces: Vec<String>,
+    #[serde(skip)]
+    pub report_interface_rates: bool,
     pub source_ip: Option<String>,
     #[serde(skip)]
     pub resolved_bind_ip: Option<IpAddr>,
@@ -97,6 +99,8 @@ pub enum TestEvent {
         phase: Phase,
         bytes_total: u64,
         bps_instant: f64,
+        #[serde(skip)]
+        interface_avg_mbps: Vec<f64>,
     },
     UdpLossProgress {
         sent: u64,

@@ -309,6 +309,7 @@ pub fn build_config(args: &Cli) -> Result<RunConfig> {
         experimental: args.experimental,
         interface: args.interface.first().cloned(),
         additional_interfaces: args.interface.iter().skip(1).cloned().collect(),
+        report_interface_rates: false,
         source_ip: args.source.clone(),
         resolved_bind_ip,
         proxy: args.proxy.clone(),

@@ -82,6 +82,74 @@ fn steady_state_view<'a>(
     Some((b_end.saturating_sub(b_start), window, steady))
 }
 
+#[derive(Default)]
+struct InterfaceCounter {
+    bytes: Arc<AtomicU64>,
+    previous: u64,
+    sum_mbps: f64,
+}
+
+struct TransferCounters {
+    interfaces: Vec<InterfaceCounter>,
+    ticks: usize,
+}
+
+impl TransferCounters {
+    fn for_run(cfg: &RunConfig) -> Self {
+        let count = if cfg.report_interface_rates {
+            cfg.additional_interfaces.len() + 1
+        } else {
+            1
+        };
+        Self::new(count)
+    }
+
+    fn new(count: usize) -> Self {
+        Self {
+            interfaces: (0..count).map(|_| InterfaceCounter::default()).collect(),
+            ticks: 0,
+        }
+    }
+
+    fn worker(&self, index: usize) -> Arc<AtomicU64> {
+        self.interfaces[index % self.interfaces.len()].bytes.clone()
+    }
+
+    fn resume(&mut self) {
+        for counter in &mut self.interfaces {
+            counter.previous = counter.bytes.load(Ordering::Relaxed);
+        }
+    }
+
+    fn total(&self) -> u64 {
+        self.interfaces
+            .iter()
+            .map(|counter| counter.bytes.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    fn sample(&mut self, elapsed: Duration) -> (u64, f64, Vec<f64>) {
+        let seconds = elapsed.as_secs_f64().max(1e-9);
+        let mut total = 0;
+        let mut delta = 0;
+        self.ticks += 1;
+        let multi = self.interfaces.len() > 1;
+        let mut averages = Vec::new();
+        for counter in &mut self.interfaces {
+            let bytes = counter.bytes.load(Ordering::Relaxed);
+            let change = bytes.saturating_sub(counter.previous);
+            counter.previous = bytes;
+            total += bytes;
+            delta += change;
+            if multi {
+                counter.sum_mbps += change as f64 / seconds * 8.0 / 1_000_000.0;
+                averages.push(counter.sum_mbps / self.ticks as f64);
+            }
+        }
+        (total, delta as f64 / seconds, averages)
+    }
+}
+
 async fn finish_workers(
     handles: Vec<tokio::task::JoinHandle<bool>>,
     cfg: &RunConfig,
@@ -131,17 +199,17 @@ pub async fn run_download_with_loaded_latency(
         ));
     }
     let stop = Arc::new(AtomicBool::new(false));
-    let total = Arc::new(AtomicU64::new(0));
+    let mut counters = TransferCounters::for_run(cfg);
     let errors = Arc::new(AtomicU64::new(0));
 
     let mut handles = Vec::new();
-    for client_http in client.worker_clients(cfg.concurrency) {
+    for (index, client_http) in client.worker_clients(cfg.concurrency).enumerate() {
         let http = client_http.clone();
         let base_url = client.down_url();
         let meas_id = client.meas_id.clone();
         let mut bytes_per_req = cfg.download_bytes_per_req;
         let stop2 = stop.clone();
-        let total2 = total.clone();
+        let total2 = counters.worker(index);
         let errors2 = errors.clone();
         let paused_w = paused.clone();
         let ev_dl = event_tx.clone();
@@ -230,7 +298,6 @@ pub async fn run_download_with_loaded_latency(
     // The phase clock counts ACTIVE time only, so a pause neither eats the
     // remaining duration nor leaks into any rate sample.
     let mut active = Duration::ZERO;
-    let mut last_bytes = 0u64;
     let mut samples: Vec<(Duration, u64)> = Vec::with_capacity(256);
     let mut mbps_samples: Vec<f64> = Vec::with_capacity(256);
 
@@ -241,7 +308,7 @@ pub async fn run_download_with_loaded_latency(
         }
         if was_paused {
             // Just resumed: restart the rate baseline so no sample spans the pause.
-            last_bytes = total.load(Ordering::Relaxed);
+            counters.resume();
         }
 
         let tick_start = Instant::now();
@@ -249,12 +316,8 @@ pub async fn run_download_with_loaded_latency(
         let tick_len = tick_start.elapsed();
         active += tick_len;
 
-        let now_total = total.load(Ordering::Relaxed);
-        let dt = tick_len.as_secs_f64().max(1e-9);
-        let dbytes = now_total.saturating_sub(last_bytes);
-        let bps_instant = (dbytes as f64) / dt;
+        let (now_total, bps_instant, interface_avg_mbps) = counters.sample(tick_len);
         let mbps_instant = (bps_instant * 8.0) / 1_000_000.0;
-        last_bytes = now_total;
         samples.push((active, now_total));
         mbps_samples.push(mbps_instant);
 
@@ -263,6 +326,7 @@ pub async fn run_download_with_loaded_latency(
                 phase: Phase::Download,
                 bytes_total: now_total,
                 bps_instant,
+                interface_avg_mbps,
             })
             .await
             .ok();
@@ -272,7 +336,7 @@ pub async fn run_download_with_loaded_latency(
     let workers = finish_workers(handles, cfg, Phase::Download, &cancel).await;
 
     let duration = active;
-    let bytes_total = total.load(Ordering::Relaxed);
+    let bytes_total = counters.total();
     let error_count = errors.load(Ordering::Relaxed);
     if error_count > 0 {
         event_tx
@@ -314,16 +378,16 @@ pub async fn run_upload_with_loaded_latency(
         ));
     }
     let stop = Arc::new(AtomicBool::new(false));
-    let total = Arc::new(AtomicU64::new(0));
+    let mut counters = TransferCounters::for_run(cfg);
     let errors = Arc::new(AtomicU64::new(0));
 
     let mut handles = Vec::new();
-    for client_http in client.worker_clients(cfg.concurrency) {
+    for (index, client_http) in client.worker_clients(cfg.concurrency).enumerate() {
         let http = client_http.clone();
         let mut url = client.up_url();
         url.query_pairs_mut().append_pair("measId", &client.meas_id);
         let stop2 = stop.clone();
-        let total2 = total.clone();
+        let total2 = counters.worker(index);
         let errors2 = errors.clone();
         let paused_w = paused.clone();
         let bytes_per_req = cfg.upload_bytes_per_req;
@@ -437,7 +501,6 @@ pub async fn run_upload_with_loaded_latency(
 
     // Active-time phase clock; see the download loop for the pause semantics.
     let mut active = Duration::ZERO;
-    let mut last_bytes = 0u64;
     let mut samples: Vec<(Duration, u64)> = Vec::with_capacity(256);
     let mut mbps_samples: Vec<f64> = Vec::with_capacity(256);
 
@@ -447,7 +510,7 @@ pub async fn run_upload_with_loaded_latency(
             break;
         }
         if was_paused {
-            last_bytes = total.load(Ordering::Relaxed);
+            counters.resume();
         }
 
         let tick_start = Instant::now();
@@ -455,12 +518,8 @@ pub async fn run_upload_with_loaded_latency(
         let tick_len = tick_start.elapsed();
         active += tick_len;
 
-        let now_total = total.load(Ordering::Relaxed);
-        let dt = tick_len.as_secs_f64().max(1e-9);
-        let dbytes = now_total.saturating_sub(last_bytes);
-        let bps_instant = (dbytes as f64) / dt;
+        let (now_total, bps_instant, interface_avg_mbps) = counters.sample(tick_len);
         let mbps_instant = (bps_instant * 8.0) / 1_000_000.0;
-        last_bytes = now_total;
         samples.push((active, now_total));
         mbps_samples.push(mbps_instant);
 
@@ -469,6 +528,7 @@ pub async fn run_upload_with_loaded_latency(
                 phase: Phase::Upload,
                 bytes_total: now_total,
                 bps_instant,
+                interface_avg_mbps,
             })
             .await
             .ok();
@@ -488,7 +548,7 @@ pub async fn run_upload_with_loaded_latency(
     let workers = finish_workers(handles, cfg, Phase::Upload, &cancel).await;
 
     let duration = active;
-    let bytes_total = total.load(Ordering::Relaxed);
+    let bytes_total = counters.total();
     let error_count = errors.load(Ordering::Relaxed);
     if error_count > 0 {
         event_tx
@@ -522,6 +582,34 @@ mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::Mutex;
+
+    #[test]
+    fn interface_rates_group_workers_and_exclude_paused_bytes() {
+        let mut counters = TransferCounters::new(2);
+        for (worker, bytes) in [125_000, 500_000, 250_000].into_iter().enumerate() {
+            counters.worker(worker).fetch_add(bytes, Ordering::Relaxed);
+        }
+        let (bytes, rate, averages) = counters.sample(Duration::from_secs(1));
+        assert_eq!((bytes, rate), (875_000, 875_000.0));
+        assert_eq!(averages, [3.0, 4.0]);
+        counters.worker(1).fetch_add(250_000, Ordering::Relaxed);
+        counters.resume();
+        counters.worker(0).fetch_add(125_000, Ordering::Relaxed);
+        let (_, rate, averages) = counters.sample(Duration::from_millis(500));
+        assert_eq!(rate, 250_000.0);
+        assert_eq!(averages, [2.5, 2.0]);
+    }
+
+    #[test]
+    fn one_interface_only_reports_the_combined_rate() {
+        let mut counters = TransferCounters::new(1);
+        counters.worker(0).fetch_add(100, Ordering::Relaxed);
+        counters.worker(1).fetch_add(200, Ordering::Relaxed);
+        assert_eq!(
+            counters.sample(Duration::from_millis(500)),
+            (300, 600.0, vec![])
+        );
+    }
 
     #[tokio::test]
     async fn checks_each_interface_across_workers_without_changing_single_interface_runs() {
