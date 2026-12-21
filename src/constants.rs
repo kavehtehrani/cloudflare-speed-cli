@@ -105,7 +105,9 @@ pub const HISTORY_PAGE_SIZE: usize = 20;
 pub const THROUGHPUT_LABEL_WIDTH: usize = 10;
 
 // Dashboard Test Activity panel layout (character cells). Speed rows read
-// `label | speed text | speed bar | latency text | latency bar`. Gated on the
+// `label | speed text | speed bar | latency text | latency bar`; idle latency
+// rows leave the speed columns blank so every latency bar shares one column
+// and one cell budget. Gated on the
 // `tui` feature because text-only builds never draw the panel.
 
 /// Speed text column: fits "1234.56 Mbps".
@@ -114,9 +116,9 @@ pub const ACTIVITY_MBPS_TEXT_WIDTH: usize = 12;
 /// Latency text column on speed rows: fits "1234.5 ms" and "timeout".
 #[cfg(feature = "tui")]
 pub const ACTIVITY_LATENCY_TEXT_WIDTH: usize = 9;
-/// Idle latency text column: fits "Idle latency: 1234.5 ms".
+/// Separator between columns.
 #[cfg(feature = "tui")]
-pub const ACTIVITY_IDLE_TEXT_WIDTH: usize = 23;
+pub const ACTIVITY_COLUMN_GAP: &str = " ";
 /// Narrowest bar worth drawing; below this the row falls back to plain text.
 #[cfg(feature = "tui")]
 pub const ACTIVITY_MIN_BAR_CELLS: usize = 4;

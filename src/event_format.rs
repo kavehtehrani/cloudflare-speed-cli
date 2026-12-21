@@ -52,10 +52,18 @@ pub fn fmt_mbps(mbps: f64) -> String {
     format!("{:.2} Mbps", mbps)
 }
 
+/// Label of idle latency lines. Shared by the text line and the dashboard row.
+pub const IDLE_LATENCY_LABEL: &str = "Idle latency:";
+
+/// `"98.4 ms"`.
+pub fn fmt_ms(ms: f64) -> String {
+    format!("{:.1} ms", ms)
+}
+
 /// `"98.4 ms"` or `"timeout"`. Shared by the text line and the dashboard row.
 pub fn fmt_loaded_latency(latency: LoadedLatency) -> String {
     match latency {
-        LoadedLatency::Ms(ms) => format!("{:.1} ms", ms),
+        LoadedLatency::Ms(ms) => fmt_ms(ms),
         LoadedLatency::Timeout => "timeout".to_string(),
     }
 }
@@ -163,7 +171,7 @@ impl EventFormatter {
                 ok: true,
                 rtt_ms: Some(ms),
             } => vec![LogLine {
-                text: format!("Idle latency: {:.1} ms", ms),
+                text: format!("{IDLE_LATENCY_LABEL} {}", fmt_ms(*ms)),
                 metrics: Some(LineMetrics::IdleLatency { ms: *ms }),
             }],
 

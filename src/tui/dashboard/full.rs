@@ -774,9 +774,10 @@ pub fn draw_dashboard_full(area: Rect, f: &mut Frame, state: &UiState) {
     );
     f.render_widget(network_info, info_row[0]);
 
-    // Test Activity panel (right): renders the tail of the rolling event log
-    // — same lines text mode (`--text`) prints to stderr, single source of
-    // truth via `crate::event_format::EventFormatter`. Scroll with
+    // Test Activity panel (right): renders the tail of the rolling event log,
+    // the same lines text mode (`--text`) prints to stderr (single source of
+    // truth via `crate::event_format::EventFormatter`). Speed and latency
+    // rows are drawn with display-only bars from each line's numbers. Scroll with
     // ↑/↓/j/k and PgUp/PgDn while on the Dashboard tab.
     let title = if state.dashboard_log_scroll > 0 {
         format!(

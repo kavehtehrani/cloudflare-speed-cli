@@ -7,25 +7,54 @@
 use super::bar::horizontal_bar;
 use super::log_style::{self, LABEL, LATENCY, STALE, TIMEOUT};
 use crate::constants::{
-    ACTIVITY_IDLE_TEXT_WIDTH, ACTIVITY_LATENCY_TEXT_WIDTH, ACTIVITY_MBPS_TEXT_WIDTH,
+    ACTIVITY_COLUMN_GAP as GAP, ACTIVITY_LATENCY_TEXT_WIDTH, ACTIVITY_MBPS_TEXT_WIDTH,
     ACTIVITY_MIN_BAR_CELLS, ACTIVITY_SPEED_BAR_SHARE, THROUGHPUT_LABEL_WIDTH,
 };
 use crate::event_format::{
     fmt_loaded_latency, fmt_mbps, throughput_label, LineMetrics, LoadedLatency, LogLine,
+    IDLE_LATENCY_LABEL,
 };
 use crate::model::Phase;
 use ratatui::{
-    style::Style,
+    style::{Color, Style},
     text::{Line, Span},
 };
 
-/// Separator between columns.
-const GAP: &str = " ";
-
-/// Speed row cells that are not bars: label, speed text, latency text and the
+/// Row cells that are not bars: label, speed text, latency text and the
 /// three gaps around the two bars.
-const SPEED_ROW_FIXED: usize =
+const ROW_FIXED: usize =
     THROUGHPUT_LABEL_WIDTH + ACTIVITY_MBPS_TEXT_WIDTH + ACTIVITY_LATENCY_TEXT_WIDTH + 3 * GAP.len();
+
+/// Bar widths for one panel width. Every row with bars uses the same layout,
+/// so speed bars and latency bars each start in one column and share one
+/// cell budget, whatever the row.
+#[derive(Debug, Clone, Copy)]
+struct RowLayout {
+    speed_cells: usize,
+    latency_cells: usize,
+}
+
+impl RowLayout {
+    /// `None` when `width` is too narrow for bars.
+    fn for_width(width: usize) -> Option<Self> {
+        let free = width.checked_sub(ROW_FIXED)?;
+        if free < 2 * ACTIVITY_MIN_BAR_CELLS {
+            return None;
+        }
+        let speed_cells = ((free as f64 * ACTIVITY_SPEED_BAR_SHARE).floor() as usize)
+            .clamp(ACTIVITY_MIN_BAR_CELLS, free - ACTIVITY_MIN_BAR_CELLS);
+        Some(Self {
+            speed_cells,
+            latency_cells: free - speed_cells,
+        })
+    }
+
+    /// Cells before the latency text: label, speed text, speed bar, and the
+    /// gaps on either side of the speed bar.
+    fn speed_columns(&self) -> usize {
+        THROUGHPUT_LABEL_WIDTH + ACTIVITY_MBPS_TEXT_WIDTH + self.speed_cells + 2 * GAP.len()
+    }
+}
 
 /// Full-scale values for the bars: the peaks seen in the log so far. Speed
 /// has one scale per direction; latency shares one scale across idle,
@@ -74,16 +103,17 @@ impl BarScales {
 /// The row for `line` with bars, or `None` when the line has no numbers or
 /// `width` is too narrow for bars (the caller then shows the styled text).
 pub fn render_line(line: &LogLine, scales: &BarScales, width: u16) -> Option<Line<'static>> {
-    let width = usize::from(width);
-    match line.metrics? {
+    let metrics = line.metrics?;
+    let layout = RowLayout::for_width(usize::from(width))?;
+    Some(match metrics {
         LineMetrics::Throughput {
             phase,
             mbps,
             latency,
             latency_fresh,
-        } => speed_row(phase, mbps, latency, latency_fresh, scales, width),
-        LineMetrics::IdleLatency { ms } => idle_row(&line.text, ms, scales, width),
-    }
+        } => speed_row(phase, mbps, latency, latency_fresh, scales, layout),
+        LineMetrics::IdleLatency { ms } => idle_row(ms, scales, layout),
+    })
 }
 
 fn speed_row(
@@ -92,17 +122,10 @@ fn speed_row(
     latency: Option<LoadedLatency>,
     latency_fresh: bool,
     scales: &BarScales,
-    width: usize,
-) -> Option<Line<'static>> {
-    let free = width.checked_sub(SPEED_ROW_FIXED)?;
-    if free < 2 * ACTIVITY_MIN_BAR_CELLS {
-        return None;
-    }
-    let speed_cells = ((free as f64 * ACTIVITY_SPEED_BAR_SHARE).floor() as usize)
-        .clamp(ACTIVITY_MIN_BAR_CELLS, free - ACTIVITY_MIN_BAR_CELLS);
-    let latency_cells = free - speed_cells;
-
+    layout: RowLayout,
+) -> Line<'static> {
     let speed_style = Style::default().fg(log_style::speed_color(phase));
+    let speed_cells = layout.speed_cells;
     let mut spans = vec![
         Span::styled(
             format!(
@@ -126,49 +149,61 @@ fn speed_row(
             speed_style,
         ),
     ];
-
     if let Some(latency) = latency {
         let color = match (latency, latency_fresh) {
-            (_, false) => STALE,
-            (LoadedLatency::Timeout, true) => TIMEOUT,
+            // Red on every line it shows: a timeout streak is the worst case.
+            (LoadedLatency::Timeout, _) => TIMEOUT,
+            (LoadedLatency::Ms(_), false) => STALE,
             (LoadedLatency::Ms(_), true) => LATENCY,
         };
-        let style = Style::default().fg(color);
         spans.push(Span::raw(GAP));
-        spans.push(Span::styled(
-            format!(
-                "{:>w$}",
-                fmt_loaded_latency(latency),
-                w = ACTIVITY_LATENCY_TEXT_WIDTH
-            ),
-            style,
-        ));
-        if let LoadedLatency::Ms(ms) = latency {
-            spans.push(Span::raw(GAP));
-            spans.push(Span::styled(
-                horizontal_bar(ms, scales.peak_latency_ms, latency_cells),
-                style,
-            ));
-        }
+        spans.extend(latency_spans(latency, color, scales, layout));
     }
-
-    Some(Line::from(spans))
+    Line::from(spans)
 }
 
-fn idle_row(text: &str, ms: f64, scales: &BarScales, width: usize) -> Option<Line<'static>> {
-    let cells = width.checked_sub(ACTIVITY_IDLE_TEXT_WIDTH + GAP.len())?;
-    if cells < ACTIVITY_MIN_BAR_CELLS {
-        return None;
-    }
-    let mut line = log_style::style_log_line(text);
-    let pad = ACTIVITY_IDLE_TEXT_WIDTH.saturating_sub(text.chars().count());
-    line.spans
-        .push(Span::raw(format!("{}{GAP}", " ".repeat(pad))));
-    line.spans.push(Span::styled(
-        horizontal_bar(ms, scales.peak_latency_ms, cells),
-        Style::default().fg(LATENCY),
+/// Idle rows leave the speed columns blank so their latency lines up with,
+/// and is drawn at the same scale and width as, the loaded latency on speed
+/// rows.
+fn idle_row(ms: f64, scales: &BarScales, layout: RowLayout) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        format!("{:<w$}", IDLE_LATENCY_LABEL, w = layout.speed_columns()),
+        Style::default().fg(LABEL),
+    )];
+    spans.extend(latency_spans(
+        LoadedLatency::Ms(ms),
+        LATENCY,
+        scales,
+        layout,
     ));
-    Some(line)
+    Line::from(spans)
+}
+
+/// Latency text right-aligned in its column, then its bar (none for a
+/// timeout).
+fn latency_spans(
+    latency: LoadedLatency,
+    color: Color,
+    scales: &BarScales,
+    layout: RowLayout,
+) -> Vec<Span<'static>> {
+    let style = Style::default().fg(color);
+    let mut spans = vec![Span::styled(
+        format!(
+            "{:>w$}",
+            fmt_loaded_latency(latency),
+            w = ACTIVITY_LATENCY_TEXT_WIDTH
+        ),
+        style,
+    )];
+    if let LoadedLatency::Ms(ms) = latency {
+        spans.push(Span::raw(GAP));
+        spans.push(Span::styled(
+            horizontal_bar(ms, scales.peak_latency_ms, layout.latency_cells),
+            style,
+        ));
+    }
+    spans
 }
 
 #[cfg(test)]
@@ -294,21 +329,62 @@ mod tests {
         assert!(!text.contains("ms"), "{text:?}");
     }
 
+    /// Character column of the first bar glyph after `after`.
+    fn bar_col_after(text: &str, after: &str) -> usize {
+        let start = text.find(after).unwrap() + after.len();
+        text[..start].chars().count()
+            + text[start..]
+                .chars()
+                .position(|c| BAR_GLYPHS.contains(&c))
+                .unwrap()
+    }
+
     #[test]
-    fn idle_row_has_aligned_bar() {
-        let line = render_line(&idle(75.0), &scales(), 60).unwrap();
-        let text = plain(&line);
-        assert!(text.starts_with("Idle latency: 75.0 ms"), "{text:?}");
-        // Bar starts right after the padded text column and its gap.
-        let bar_col = text.chars().position(|c| BAR_GLYPHS.contains(&c));
-        assert_eq!(bar_col, Some(24));
+    fn idle_and_loaded_latency_share_column_and_width() {
+        // Bufferbloat must read at a glance: the same ms scale has to map
+        // onto the same column and cell budget on idle and loaded rows.
+        let idle = plain(&render_line(&idle(30.0), &scales(), 73).unwrap());
+        let loaded = plain(
+            &render_line(
+                &speed(Phase::Download, 200.0, Some(LoadedLatency::Ms(90.0)), true),
+                &scales(),
+                73,
+            )
+            .unwrap(),
+        );
+        assert!(idle.starts_with("Idle latency:"), "{idle:?}");
+        let text_col = |s: &str, needle: &str| s.find(needle).map(|b| s[..b].chars().count());
+        assert_eq!(text_col(&idle, "30.0 ms"), text_col(&loaded, "90.0 ms"));
+        assert_eq!(
+            bar_col_after(&idle, "30.0 ms"),
+            bar_col_after(&loaded, "90.0 ms")
+        );
+        let bar_len = |s: &str| s.chars().filter(|c| BAR_GLYPHS.contains(c)).count();
+        let loaded_latency_bar = bar_len(&loaded[loaded.find("90.0 ms").unwrap()..]);
+        assert!(
+            loaded_latency_bar >= 2 * bar_len(&idle),
+            "3x the latency should look much longer: idle {idle:?} loaded {loaded:?}"
+        );
+    }
+
+    #[test]
+    fn stale_timeout_stays_red() {
+        let line = render_line(
+            &speed(Phase::Upload, 40.0, Some(LoadedLatency::Timeout), false),
+            &scales(),
+            60,
+        )
+        .unwrap();
+        assert_eq!(span_with(&line, "timeout").style.fg, Some(Color::Red));
     }
 
     #[test]
     fn narrow_panel_falls_back() {
         let tick = speed(Phase::Download, 200.0, Some(LoadedLatency::Ms(98.4)), true);
         assert!(render_line(&tick, &scales(), 30).is_none());
-        assert!(render_line(&idle(20.0), &scales(), 20).is_none());
+        // Idle rows fall back at the same width as speed rows, so the panel
+        // never mixes bar rows and text rows.
+        assert!(render_line(&idle(20.0), &scales(), 40).is_none());
         let header = LogLine::from("== Download ==".to_string());
         assert!(render_line(&header, &scales(), 200).is_none());
     }

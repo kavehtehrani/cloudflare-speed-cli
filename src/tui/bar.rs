@@ -1,6 +1,8 @@
 //! Horizontal bars drawn with Unicode block characters, shared by the
 //! traceroute view and the dashboard's Test Activity panel.
 
+use ratatui::symbols::block;
+
 /// Render a horizontal bar for `value` on a `0..=max` scale.
 ///
 /// `width` is the cell budget. Uses Unicode 1/8 block
@@ -17,16 +19,19 @@ pub(super) fn horizontal_bar(value: f64, max: f64, width: usize) -> String {
     let filled_steps = filled_steps.clamp(1, width * 8);
     let full_cells = filled_steps / 8;
     let remainder = filled_steps % 8;
+    // Indexed by eighths - 1.
     let partials = [
-        '\u{258F}', '\u{258E}', '\u{258D}', '\u{258C}', '\u{258B}', '\u{258A}', '\u{2589}',
-        '\u{2588}',
+        block::ONE_EIGHTH,
+        block::ONE_QUARTER,
+        block::THREE_EIGHTHS,
+        block::HALF,
+        block::FIVE_EIGHTHS,
+        block::THREE_QUARTERS,
+        block::SEVEN_EIGHTHS,
     ];
-    let mut out = String::with_capacity(width * 4);
-    for _ in 0..full_cells {
-        out.push('\u{2588}');
-    }
+    let mut out = block::FULL.repeat(full_cells);
     if remainder > 0 && full_cells < width {
-        out.push(partials[remainder - 1]);
+        out.push_str(partials[remainder - 1]);
     }
     out
 }
@@ -76,5 +81,12 @@ mod tests {
         // 1 on a 0..1000 scale rounds to zero eighths; it still gets the
         // thinnest glyph so a non-zero reading never looks like zero.
         assert_eq!(horizontal_bar(1.0, 1000.0, 4), "\u{258F}");
+    }
+
+    #[test]
+    fn bar_uses_exact_partial_glyphs() {
+        // 5/8 of one cell, and 1 full + 3/8 of two cells.
+        assert_eq!(horizontal_bar(5.0, 8.0, 1), "\u{258B}");
+        assert_eq!(horizontal_bar(11.0, 16.0, 2), "\u{2588}\u{258D}");
     }
 }
