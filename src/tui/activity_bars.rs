@@ -5,7 +5,7 @@
 //! stored lines) stay free of bar glyphs.
 
 use super::bar::horizontal_bar;
-use super::log_style::{self, LABEL, LATENCY, STALE, TIMEOUT};
+use super::log_style::{self, LABEL, LATENCY, TIMEOUT};
 use crate::constants::{
     ACTIVITY_COLUMN_GAP as GAP, ACTIVITY_LATENCY_TEXT_WIDTH, ACTIVITY_MBPS_TEXT_WIDTH,
     ACTIVITY_MIN_BAR_CELLS, ACTIVITY_SPEED_BAR_SHARE, THROUGHPUT_LABEL_WIDTH,
@@ -110,8 +110,7 @@ pub fn render_line(line: &LogLine, scales: &BarScales, width: u16) -> Option<Lin
             phase,
             mbps,
             latency,
-            latency_fresh,
-        } => speed_row(phase, mbps, latency, latency_fresh, scales, layout),
+        } => speed_row(phase, mbps, latency, scales, layout),
         LineMetrics::IdleLatency { ms } => idle_row(ms, scales, layout),
     })
 }
@@ -120,7 +119,6 @@ fn speed_row(
     phase: Phase,
     mbps: f64,
     latency: Option<LoadedLatency>,
-    latency_fresh: bool,
     scales: &BarScales,
     layout: RowLayout,
 ) -> Line<'static> {
@@ -150,11 +148,9 @@ fn speed_row(
         ),
     ];
     if let Some(latency) = latency {
-        let color = match (latency, latency_fresh) {
-            // Red on every line it shows: a timeout streak is the worst case.
-            (LoadedLatency::Timeout, _) => TIMEOUT,
-            (LoadedLatency::Ms(_), false) => STALE,
-            (LoadedLatency::Ms(_), true) => LATENCY,
+        let color = match latency {
+            LoadedLatency::Timeout => TIMEOUT,
+            LoadedLatency::Ms(_) => LATENCY,
         };
         spans.push(Span::raw(GAP));
         spans.extend(latency_spans(latency, color, scales, layout));
@@ -218,14 +214,13 @@ mod tests {
         '\u{258F}',
     ];
 
-    fn speed(phase: Phase, mbps: f64, latency: Option<LoadedLatency>, fresh: bool) -> LogLine {
+    fn speed(phase: Phase, mbps: f64, latency: Option<LoadedLatency>) -> LogLine {
         LogLine {
             text: String::new(),
             metrics: Some(LineMetrics::Throughput {
                 phase,
                 mbps,
                 latency,
-                latency_fresh: fresh,
             }),
         }
     }
@@ -259,9 +254,9 @@ mod tests {
     #[test]
     fn scales_split_speed_share_latency() {
         let log = vec![
-            speed(Phase::Download, 300.0, None, false),
-            speed(Phase::Download, 200.0, Some(LoadedLatency::Ms(150.0)), true),
-            speed(Phase::Upload, 50.0, Some(LoadedLatency::Timeout), true),
+            speed(Phase::Download, 300.0, None),
+            speed(Phase::Download, 200.0, Some(LoadedLatency::Ms(150.0))),
+            speed(Phase::Upload, 50.0, Some(LoadedLatency::Timeout)),
             idle(20.0),
             LogLine::from("== Summary ==".to_string()),
         ];
@@ -270,13 +265,8 @@ mod tests {
 
     #[test]
     fn latency_column_is_aligned() {
-        let slow = speed(Phase::Download, 9.5, Some(LoadedLatency::Ms(98.4)), true);
-        let fast = speed(
-            Phase::Download,
-            1234.56,
-            Some(LoadedLatency::Ms(98.4)),
-            true,
-        );
+        let slow = speed(Phase::Download, 9.5, Some(LoadedLatency::Ms(98.4)));
+        let fast = speed(Phase::Download, 1234.56, Some(LoadedLatency::Ms(98.4)));
         let slow = plain(&render_line(&slow, &scales(), 60).unwrap());
         let fast = plain(&render_line(&fast, &scales(), 60).unwrap());
         assert!(slow.contains("9.50 Mbps"), "{slow:?}");
@@ -289,27 +279,20 @@ mod tests {
     }
 
     #[test]
-    fn stale_latency_is_dimmed() {
-        let fresh = render_line(
-            &speed(Phase::Download, 200.0, Some(LoadedLatency::Ms(98.4)), true),
+    fn loaded_latency_is_yellow() {
+        let line = render_line(
+            &speed(Phase::Download, 200.0, Some(LoadedLatency::Ms(98.4))),
             &scales(),
             60,
         )
         .unwrap();
-        let stale = render_line(
-            &speed(Phase::Download, 200.0, Some(LoadedLatency::Ms(98.4)), false),
-            &scales(),
-            60,
-        )
-        .unwrap();
-        assert_eq!(span_with(&fresh, "98.4 ms").style.fg, Some(Color::Yellow));
-        assert_eq!(span_with(&stale, "98.4 ms").style.fg, Some(Color::DarkGray));
+        assert_eq!(span_with(&line, "98.4 ms").style.fg, Some(Color::Yellow));
     }
 
     #[test]
     fn timeout_is_red_without_bar() {
         let line = render_line(
-            &speed(Phase::Upload, 40.0, Some(LoadedLatency::Timeout), true),
+            &speed(Phase::Upload, 40.0, Some(LoadedLatency::Timeout)),
             &scales(),
             60,
         )
@@ -322,7 +305,7 @@ mod tests {
 
     #[test]
     fn speed_without_latency_has_one_bar() {
-        let line = render_line(&speed(Phase::Download, 150.0, None, false), &scales(), 60).unwrap();
+        let line = render_line(&speed(Phase::Download, 150.0, None), &scales(), 60).unwrap();
         let text = plain(&line);
         assert!(text.starts_with("Download:  150.00 Mbps "), "{text:?}");
         assert!(text.contains(BAR_GLYPHS));
@@ -346,7 +329,7 @@ mod tests {
         let idle = plain(&render_line(&idle(30.0), &scales(), 73).unwrap());
         let loaded = plain(
             &render_line(
-                &speed(Phase::Download, 200.0, Some(LoadedLatency::Ms(90.0)), true),
+                &speed(Phase::Download, 200.0, Some(LoadedLatency::Ms(90.0))),
                 &scales(),
                 73,
             )
@@ -368,19 +351,8 @@ mod tests {
     }
 
     #[test]
-    fn stale_timeout_stays_red() {
-        let line = render_line(
-            &speed(Phase::Upload, 40.0, Some(LoadedLatency::Timeout), false),
-            &scales(),
-            60,
-        )
-        .unwrap();
-        assert_eq!(span_with(&line, "timeout").style.fg, Some(Color::Red));
-    }
-
-    #[test]
     fn narrow_panel_falls_back() {
-        let tick = speed(Phase::Download, 200.0, Some(LoadedLatency::Ms(98.4)), true);
+        let tick = speed(Phase::Download, 200.0, Some(LoadedLatency::Ms(98.4)));
         assert!(render_line(&tick, &scales(), 30).is_none());
         // Idle rows fall back at the same width as speed rows, so the panel
         // never mixes bar rows and text rows.

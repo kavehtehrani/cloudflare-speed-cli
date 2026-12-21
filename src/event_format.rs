@@ -23,8 +23,6 @@ pub enum LineMetrics {
         phase: Phase,
         mbps: f64,
         latency: Option<LoadedLatency>,
-        /// True when `latency` arrived since the previous tick of this phase.
-        latency_fresh: bool,
     },
     IdleLatency {
         ms: f64,
@@ -73,27 +71,6 @@ pub fn throughput_label(phase: Phase) -> String {
     format!("{phase:?}:")
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-struct LatestLatency {
-    reading: Option<LoadedLatency>,
-    fresh: bool,
-}
-
-impl LatestLatency {
-    fn record(&mut self, reading: LoadedLatency) {
-        self.reading = Some(reading);
-        self.fresh = true;
-    }
-
-    /// The reading to show on the next tick, and whether it is new since the
-    /// previous tick.
-    fn take_for_tick(&mut self) -> (Option<LoadedLatency>, bool) {
-        let out = (self.reading, self.fresh);
-        self.fresh = false;
-        out
-    }
-}
-
 /// Turns `TestEvent`s into Test Activity lines.
 ///
 /// Both the CLI text mode (`run_text`) and the TUI dashboard's Test Activity
@@ -103,12 +80,12 @@ impl LatestLatency {
 /// loaded latency per phase and appends it to that phase's speed lines.
 #[derive(Debug, Default)]
 pub struct EventFormatter {
-    download: LatestLatency,
-    upload: LatestLatency,
+    download: Option<LoadedLatency>,
+    upload: Option<LoadedLatency>,
 }
 
 impl EventFormatter {
-    fn latest_mut(&mut self, phase: Phase) -> Option<&mut LatestLatency> {
+    fn latest_mut(&mut self, phase: Phase) -> Option<&mut Option<LoadedLatency>> {
         match phase {
             Phase::Download => Some(&mut self.download),
             Phase::Upload => Some(&mut self.upload),
@@ -120,7 +97,7 @@ impl EventFormatter {
         match ev {
             TestEvent::PhaseStarted { phase } => {
                 if let Some(latest) = self.latest_mut(*phase) {
-                    *latest = LatestLatency::default();
+                    *latest = None;
                 }
                 vec![format!("== {phase:?} ==").into()]
             }
@@ -132,7 +109,7 @@ impl EventFormatter {
                     return Vec::new();
                 };
                 let mbps = (bps_instant * 8.0) / 1_000_000.0;
-                let (latency, latency_fresh) = latest.take_for_tick();
+                let latency = *latest;
                 let mut text = format!("{} {}", throughput_label(*phase), fmt_mbps(mbps));
                 if let Some(latency) = latency {
                     text.push_str(&format!(", latency {}", fmt_loaded_latency(latency)));
@@ -143,7 +120,6 @@ impl EventFormatter {
                         phase: *phase,
                         mbps,
                         latency,
-                        latency_fresh,
                     }),
                 }]
             }
@@ -157,7 +133,7 @@ impl EventFormatter {
                 ..
             } => {
                 if let Some(latest) = self.latest_mut(*during) {
-                    latest.record(match (ok, rtt_ms) {
+                    *latest = Some(match (ok, rtt_ms) {
                         (true, Some(ms)) => LoadedLatency::Ms(*ms),
                         _ => LoadedLatency::Timeout,
                     });
@@ -503,7 +479,6 @@ mod tests {
                 phase: Phase::Download,
                 mbps: 268.10,
                 latency: None,
-                latency_fresh: false,
             })
         );
     }
@@ -519,20 +494,19 @@ mod tests {
             first.metrics,
             Some(LineMetrics::Throughput {
                 latency: Some(LoadedLatency::Ms(ms)),
-                latency_fresh: true,
                 ..
             }) if ms == 98.4
         ));
 
-        // No new probe since the last tick: same value, no longer fresh.
+        // No new probe since the last tick: the same reading carries over.
         let second = only_line(&mut f, &tick(Phase::Download, 301.44));
         assert_eq!(second.text, "Download: 301.44 Mbps, latency 98.4 ms");
         assert!(matches!(
             second.metrics,
             Some(LineMetrics::Throughput {
-                latency_fresh: false,
+                latency: Some(LoadedLatency::Ms(ms)),
                 ..
-            })
+            }) if ms == 98.4
         ));
     }
 

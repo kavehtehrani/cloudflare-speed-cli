@@ -18,8 +18,6 @@ const HEADER: Color = Color::Magenta;
 const PATH: Color = Color::DarkGray;
 /// A loaded latency probe that failed.
 pub(super) const TIMEOUT: Color = Color::Red;
-/// A repeated reading: no new probe since the previous line.
-pub(super) const STALE: Color = Color::DarkGray;
 
 /// Speed colour per direction, so Download/Upload stay visually distinct.
 pub(super) fn speed_color(phase: Phase) -> Color {
