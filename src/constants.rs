@@ -103,3 +103,24 @@ pub const HISTORY_PAGE_SIZE: usize = 20;
 /// Width the "Download:" / "Upload:" labels are padded to, so values line up
 /// in a column (summary lines and the dashboard's speed rows).
 pub const THROUGHPUT_LABEL_WIDTH: usize = 10;
+
+// Dashboard Test Activity panel layout (character cells). Speed rows read
+// `label | speed text | speed bar | latency text | latency bar`. Gated on the
+// `tui` feature because text-only builds never draw the panel.
+
+/// Speed text column: fits "1234.56 Mbps".
+#[cfg(feature = "tui")]
+pub const ACTIVITY_MBPS_TEXT_WIDTH: usize = 12;
+/// Latency text column on speed rows: fits "1234.5 ms" and "timeout".
+#[cfg(feature = "tui")]
+pub const ACTIVITY_LATENCY_TEXT_WIDTH: usize = 9;
+/// Idle latency text column: fits "Idle latency: 1234.5 ms".
+#[cfg(feature = "tui")]
+pub const ACTIVITY_IDLE_TEXT_WIDTH: usize = 23;
+/// Narrowest bar worth drawing; below this the row falls back to plain text.
+#[cfg(feature = "tui")]
+pub const ACTIVITY_MIN_BAR_CELLS: usize = 4;
+/// Share of a speed row's free width given to the speed bar; the latency bar
+/// gets the rest.
+#[cfg(feature = "tui")]
+pub const ACTIVITY_SPEED_BAR_SHARE: f64 = 0.6;

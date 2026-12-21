@@ -1,3 +1,5 @@
+mod activity_bars;
+mod bar;
 mod charts;
 mod dashboard;
 mod export;

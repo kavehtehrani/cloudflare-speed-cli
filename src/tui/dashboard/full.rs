@@ -11,6 +11,7 @@ use ratatui::{
     Frame,
 };
 
+use super::super::activity_bars;
 use super::super::charts;
 use super::super::log_style;
 use super::super::state::{push_wrapped_status_kv, UiState, REDACTED_PLACEHOLDER};
@@ -817,9 +818,16 @@ pub fn draw_dashboard_full(area: Rect, f: &mut Frame, state: &UiState) {
         // scroll == N → window ends N lines before the newest.
         let end = total.saturating_sub(state.dashboard_log_scroll);
         let start = end.saturating_sub(visible_rows);
+        // Scales cover the whole log, not just the visible window, so a bar
+        // keeps its length while it scrolls.
+        let scales = activity_bars::BarScales::from_log(&state.text_log);
         state.text_log[start..end]
             .iter()
-            .map(|entry| log_style::style_log_line(&redact_log_line(&entry.text, state)))
+            .map(|entry| {
+                activity_bars::render_line(entry, &scales, inner.width).unwrap_or_else(|| {
+                    log_style::style_log_line(&redact_log_line(&entry.text, state))
+                })
+            })
             .collect()
     };
 

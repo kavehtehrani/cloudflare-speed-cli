@@ -2,19 +2,32 @@
 //! Test Activity panel. Pure formatting layer: input strings stay byte-identical
 //! to what text mode prints, only the rendering picks up colour.
 
+use crate::model::Phase;
 use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
 };
 
-const LABEL: Color = Color::Gray;
+pub(super) const LABEL: Color = Color::Gray;
 const NUMBER: Color = Color::Cyan;
 const SPEED_DOWN: Color = Color::Green;
 const SPEED_UP: Color = Color::Cyan;
-const LATENCY: Color = Color::Yellow;
+pub(super) const LATENCY: Color = Color::Yellow;
 const PERCENT: Color = Color::Magenta;
 const HEADER: Color = Color::Magenta;
 const PATH: Color = Color::DarkGray;
+/// A loaded latency probe that failed.
+pub(super) const TIMEOUT: Color = Color::Red;
+/// A repeated reading: no new probe since the previous line.
+pub(super) const STALE: Color = Color::DarkGray;
+
+/// Speed colour per direction, so Download/Upload stay visually distinct.
+pub(super) fn speed_color(phase: Phase) -> Color {
+    match phase {
+        Phase::Upload => SPEED_UP,
+        _ => SPEED_DOWN,
+    }
+}
 
 /// Style a single log line for the Test Activity panel.
 pub fn style_log_line(line: &str) -> Line<'static> {
