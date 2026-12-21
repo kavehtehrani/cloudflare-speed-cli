@@ -775,7 +775,7 @@ pub fn draw_dashboard_full(area: Rect, f: &mut Frame, state: &UiState) {
 
     // Test Activity panel (right): renders the tail of the rolling event log
     // — same lines text mode (`--text`) prints to stderr, single source of
-    // truth via `crate::event_format::format_event_lines`. Scroll with
+    // truth via `crate::event_format::EventFormatter`. Scroll with
     // ↑/↓/j/k and PgUp/PgDn while on the Dashboard tab.
     let title = if state.dashboard_log_scroll > 0 {
         format!(
@@ -819,7 +819,7 @@ pub fn draw_dashboard_full(area: Rect, f: &mut Frame, state: &UiState) {
         let start = end.saturating_sub(visible_rows);
         state.text_log[start..end]
             .iter()
-            .map(|s| log_style::style_log_line(&redact_log_line(s, state)))
+            .map(|entry| log_style::style_log_line(&redact_log_line(&entry.text, state)))
             .collect()
     };
 

@@ -1,3 +1,4 @@
+use crate::event_format::{EventFormatter, LogLine};
 use crate::model::{
     DnsSummary, IpVersionComparison, Phase, RunResult, TlsSummary, TracerouteHop, TracerouteSummary,
 };
@@ -201,7 +202,10 @@ pub struct UiState {
     pub run_start: Instant,
     pub last_result: Option<RunResult>,
     pub update_status: Option<Option<String>>,
-    pub text_log: Vec<String>,
+    pub text_log: Vec<LogLine>,
+    /// Builds `text_log` lines from engine events; remembers the latest loaded
+    /// latency per phase between events.
+    pub log_formatter: EventFormatter,
     pub dashboard_log_scroll: usize,
     pub charts_network_filter: Option<String>,
     pub charts_available_networks: Vec<String>,
@@ -229,6 +233,7 @@ impl Default for UiState {
             last_result: None,
             update_status: None,
             text_log: Vec::new(),
+            log_formatter: EventFormatter::default(),
             dashboard_log_scroll: 0,
             charts_network_filter: None,
             charts_available_networks: Vec::new(),
@@ -327,9 +332,9 @@ impl UiState {
         }
     }
 
-    pub fn push_log_line(log: &mut Vec<String>, line: String) {
+    pub fn push_log_line(log: &mut Vec<LogLine>, line: impl Into<LogLine>) {
         const MAX: usize = 500;
-        log.push(line);
+        log.push(line.into());
         if log.len() > MAX {
             let _ = log.drain(0..(log.len() - MAX));
         }
@@ -355,6 +360,7 @@ impl UiState {
         };
 
         self.text_log.clear();
+        self.log_formatter = EventFormatter::default();
         self.dashboard_log_scroll = 0;
     }
 

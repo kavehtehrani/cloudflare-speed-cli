@@ -1,4 +1,4 @@
-//! Colorizes plain-text log lines from `format_event_lines` for the dashboard's
+//! Colorizes plain-text log lines from `EventFormatter` for the dashboard's
 //! Test Activity panel. Pure formatting layer: input strings stay byte-identical
 //! to what text mode prints, only the rendering picks up colour.
 

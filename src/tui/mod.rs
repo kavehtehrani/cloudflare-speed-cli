@@ -602,7 +602,7 @@ async fn start_run(args: &Cli) -> Result<RunCtx> {
 
 fn apply_event(state: &mut UiState, ev: TestEvent) {
     // Append the same lines text mode would print to the activity log.
-    let added = crate::event_format::format_event_lines(&ev);
+    let added = state.log_formatter.format(&ev);
     if !added.is_empty() {
         let added_count = added.len();
         for line in added {

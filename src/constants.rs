@@ -99,3 +99,7 @@ pub const HISTORY_LAZY_LOAD_THRESHOLD: usize = 10;
 
 /// Rows PageUp/PageDown jump by in the History tab.
 pub const HISTORY_PAGE_SIZE: usize = 20;
+
+/// Width the "Download:" / "Upload:" labels are padded to, so values line up
+/// in a column (summary lines and the dashboard's speed rows).
+pub const THROUGHPUT_LABEL_WIDTH: usize = 10;

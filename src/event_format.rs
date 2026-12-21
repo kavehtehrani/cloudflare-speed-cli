@@ -7,41 +7,182 @@ pub fn format_saved_line(path: &Path) -> String {
     format!("Saved: {}", path.display())
 }
 
-/// Returns the text-mode log lines for a given `TestEvent`.
+/// Most recent loaded-latency probe result for a throughput phase.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LoadedLatency {
+    Ms(f64),
+    Timeout,
+}
+
+/// The numbers behind a log line, kept for display-only visuals such as the
+/// dashboard's bars. Never rendered into `LogLine::text`, so text logs stay
+/// plain.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LineMetrics {
+    Throughput {
+        phase: Phase,
+        mbps: f64,
+        latency: Option<LoadedLatency>,
+        /// True when `latency` arrived since the previous tick of this phase.
+        latency_fresh: bool,
+    },
+    IdleLatency {
+        ms: f64,
+    },
+}
+
+/// One Test Activity line: the text both modes print, plus its numbers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LogLine {
+    pub text: String,
+    pub metrics: Option<LineMetrics>,
+}
+
+impl From<String> for LogLine {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            metrics: None,
+        }
+    }
+}
+
+/// `"268.10 Mbps"`. Shared by the text line and the dashboard row.
+pub fn fmt_mbps(mbps: f64) -> String {
+    format!("{:.2} Mbps", mbps)
+}
+
+/// `"98.4 ms"` or `"timeout"`. Shared by the text line and the dashboard row.
+pub fn fmt_loaded_latency(latency: LoadedLatency) -> String {
+    match latency {
+        LoadedLatency::Ms(ms) => format!("{:.1} ms", ms),
+        LoadedLatency::Timeout => "timeout".to_string(),
+    }
+}
+
+/// `"Download:"` / `"Upload:"`.
+pub fn throughput_label(phase: Phase) -> String {
+    format!("{phase:?}:")
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct LatestLatency {
+    reading: Option<LoadedLatency>,
+    fresh: bool,
+}
+
+impl LatestLatency {
+    fn record(&mut self, reading: LoadedLatency) {
+        self.reading = Some(reading);
+        self.fresh = true;
+    }
+
+    /// The reading to show on the next tick, and whether it is new since the
+    /// previous tick.
+    fn take_for_tick(&mut self) -> (Option<LoadedLatency>, bool) {
+        let out = (self.reading, self.fresh);
+        self.fresh = false;
+        out
+    }
+}
+
+/// Turns `TestEvent`s into Test Activity lines.
 ///
 /// Both the CLI text mode (`run_text`) and the TUI dashboard's Test Activity
-/// panel render whatever this function returns, so a future event addition
-/// only needs to be added here.
-pub fn format_event_lines(ev: &TestEvent) -> Vec<String> {
-    match ev {
-        TestEvent::PhaseStarted { phase } => vec![format!("== {phase:?} ==")],
+/// panel render whatever this returns, so a future event addition only needs
+/// to be added here. It is stateful because loaded latency probes and
+/// throughput ticks arrive as separate events: it remembers the latest
+/// loaded latency per phase and appends it to that phase's speed lines.
+#[derive(Debug, Default)]
+pub struct EventFormatter {
+    download: LatestLatency,
+    upload: LatestLatency,
+}
 
-        TestEvent::ThroughputTick {
-            phase, bps_instant, ..
-        } => {
-            if matches!(phase, Phase::Download | Phase::Upload) {
+impl EventFormatter {
+    fn latest_mut(&mut self, phase: Phase) -> Option<&mut LatestLatency> {
+        match phase {
+            Phase::Download => Some(&mut self.download),
+            Phase::Upload => Some(&mut self.upload),
+            _ => None,
+        }
+    }
+
+    pub fn format(&mut self, ev: &TestEvent) -> Vec<LogLine> {
+        match ev {
+            TestEvent::PhaseStarted { phase } => {
+                if let Some(latest) = self.latest_mut(*phase) {
+                    *latest = LatestLatency::default();
+                }
+                vec![format!("== {phase:?} ==").into()]
+            }
+
+            TestEvent::ThroughputTick {
+                phase, bps_instant, ..
+            } => {
+                let Some(latest) = self.latest_mut(*phase) else {
+                    return Vec::new();
+                };
                 let mbps = (bps_instant * 8.0) / 1_000_000.0;
-                vec![format!("{phase:?}: {:.2} Mbps", mbps)]
-            } else {
+                let (latency, latency_fresh) = latest.take_for_tick();
+                let mut text = format!("{} {}", throughput_label(*phase), fmt_mbps(mbps));
+                if let Some(latency) = latency {
+                    text.push_str(&format!(", latency {}", fmt_loaded_latency(latency)));
+                }
+                vec![LogLine {
+                    text,
+                    metrics: Some(LineMetrics::Throughput {
+                        phase: *phase,
+                        mbps,
+                        latency,
+                        latency_fresh,
+                    }),
+                }]
+            }
+
+            // Loaded probes print nothing themselves; their result rides on
+            // the next speed line of the same phase.
+            TestEvent::LatencySample {
+                during: Some(during),
+                ok,
+                rtt_ms,
+                ..
+            } => {
+                if let Some(latest) = self.latest_mut(*during) {
+                    latest.record(match (ok, rtt_ms) {
+                        (true, Some(ms)) => LoadedLatency::Ms(*ms),
+                        _ => LoadedLatency::Timeout,
+                    });
+                }
                 Vec::new()
             }
-        }
 
-        TestEvent::LatencySample {
-            phase,
-            ok,
-            rtt_ms,
-            during,
-        } => {
-            if !ok {
-                return Vec::new();
-            }
-            let Some(ms) = rtt_ms else { return Vec::new() };
-            match (phase, during) {
-                (Phase::IdleLatency, None) => vec![format!("Idle latency: {:.1} ms", ms)],
-                _ => Vec::new(),
-            }
+            TestEvent::LatencySample {
+                phase: Phase::IdleLatency,
+                during: None,
+                ok: true,
+                rtt_ms: Some(ms),
+            } => vec![LogLine {
+                text: format!("Idle latency: {:.1} ms", ms),
+                metrics: Some(LineMetrics::IdleLatency { ms: *ms }),
+            }],
+
+            other => plain_event_lines(other)
+                .into_iter()
+                .map(LogLine::from)
+                .collect(),
         }
+    }
+}
+
+/// Lines for events that carry no numbers worth visualising.
+fn plain_event_lines(ev: &TestEvent) -> Vec<String> {
+    match ev {
+        // Handled in `EventFormatter::format`. Listed so a new event variant
+        // still forces a decision here.
+        TestEvent::PhaseStarted { .. }
+        | TestEvent::ThroughputTick { .. }
+        | TestEvent::LatencySample { .. } => Vec::new(),
 
         TestEvent::Info { message } => vec![message.clone()],
 
@@ -135,10 +276,6 @@ pub fn format_event_lines(ev: &TestEvent) -> Vec<String> {
     }
 }
 
-/// Pad the label with a trailing colon to 10 characters so "Download:"
-/// and "Upload:" align in the output column.
-const THROUGHPUT_LABEL_WIDTH: usize = 10;
-
 fn fmt_throughput(label: &str, values: &[f64]) -> Option<String> {
     let m = crate::metrics::compute_sample_metrics(values)?;
     Some(format!(
@@ -150,7 +287,7 @@ fn fmt_throughput(label: &str, values: &[f64]) -> Option<String> {
         m.p75,
         m.p95,
         m.p99,
-        width = THROUGHPUT_LABEL_WIDTH,
+        width = crate::constants::THROUGHPUT_LABEL_WIDTH,
     ))
 }
 
@@ -186,7 +323,7 @@ fn y_values(points: &[(f64, f64)]) -> Vec<f64> {
 /// tick spam.
 ///
 /// The `== Summary ==` header is intentionally NOT emitted here — the engine
-/// already fires `PhaseStarted { Phase::Summary }` which `format_event_lines`
+/// already fires `PhaseStarted { Phase::Summary }` which `EventFormatter::format`
 /// renders as that header. Duplicating it here would print it twice.
 pub fn format_result_summary(
     result: &RunResult,
@@ -321,5 +458,125 @@ mod tests {
         let out = format_result_summary(&r, &[], &[], &[], &[], &[]);
         assert!(!out.iter().any(|l| l.starts_with("Bufferbloat:")));
         assert!(out.iter().any(|l| l == "Stability: A (CV 5.0%, UL 5.0%)"));
+    }
+
+    fn tick(phase: Phase, mbps: f64) -> TestEvent {
+        TestEvent::ThroughputTick {
+            phase,
+            bytes_total: 0,
+            bps_instant: mbps * 1_000_000.0 / 8.0,
+        }
+    }
+
+    /// Loaded latency probe result for `phase`; `None` is a failed probe.
+    fn loaded(phase: Phase, rtt_ms: Option<f64>) -> TestEvent {
+        TestEvent::LatencySample {
+            phase,
+            during: Some(phase),
+            rtt_ms,
+            ok: rtt_ms.is_some(),
+        }
+    }
+
+    fn only_line(f: &mut EventFormatter, ev: &TestEvent) -> LogLine {
+        let mut lines = f.format(ev);
+        assert_eq!(lines.len(), 1, "expected exactly one line for {ev:?}");
+        lines.remove(0)
+    }
+
+    #[test]
+    fn tick_without_latency_shows_speed_only() {
+        let mut f = EventFormatter::default();
+        let line = only_line(&mut f, &tick(Phase::Download, 268.10));
+        assert_eq!(line.text, "Download: 268.10 Mbps");
+        assert_eq!(
+            line.metrics,
+            Some(LineMetrics::Throughput {
+                phase: Phase::Download,
+                mbps: 268.10,
+                latency: None,
+                latency_fresh: false,
+            })
+        );
+    }
+
+    #[test]
+    fn tick_after_loaded_sample_appends_latency() {
+        let mut f = EventFormatter::default();
+        assert!(f.format(&loaded(Phase::Download, Some(98.4))).is_empty());
+
+        let first = only_line(&mut f, &tick(Phase::Download, 268.10));
+        assert_eq!(first.text, "Download: 268.10 Mbps, latency 98.4 ms");
+        assert!(matches!(
+            first.metrics,
+            Some(LineMetrics::Throughput {
+                latency: Some(LoadedLatency::Ms(ms)),
+                latency_fresh: true,
+                ..
+            }) if ms == 98.4
+        ));
+
+        // No new probe since the last tick: same value, no longer fresh.
+        let second = only_line(&mut f, &tick(Phase::Download, 301.44));
+        assert_eq!(second.text, "Download: 301.44 Mbps, latency 98.4 ms");
+        assert!(matches!(
+            second.metrics,
+            Some(LineMetrics::Throughput {
+                latency_fresh: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn failed_loaded_sample_shows_timeout() {
+        let mut f = EventFormatter::default();
+        f.format(&loaded(Phase::Upload, None));
+        let line = only_line(&mut f, &tick(Phase::Upload, 140.22));
+        assert_eq!(line.text, "Upload: 140.22 Mbps, latency timeout");
+    }
+
+    #[test]
+    fn loaded_sample_emits_no_line() {
+        let mut f = EventFormatter::default();
+        assert!(f.format(&loaded(Phase::Download, Some(50.0))).is_empty());
+        assert!(f.format(&loaded(Phase::Upload, None)).is_empty());
+    }
+
+    #[test]
+    fn download_latency_does_not_leak_into_upload() {
+        let mut f = EventFormatter::default();
+        f.format(&loaded(Phase::Download, Some(98.4)));
+        let line = only_line(&mut f, &tick(Phase::Upload, 140.22));
+        assert_eq!(line.text, "Upload: 140.22 Mbps");
+    }
+
+    #[test]
+    fn phase_start_resets_latest_latency() {
+        // A TUI rerun reuses the formatter: the previous run's reading must
+        // not prefix the next run's first ticks.
+        let mut f = EventFormatter::default();
+        f.format(&loaded(Phase::Download, Some(98.4)));
+        f.format(&TestEvent::PhaseStarted {
+            phase: Phase::Download,
+        });
+        let line = only_line(&mut f, &tick(Phase::Download, 268.10));
+        assert_eq!(line.text, "Download: 268.10 Mbps");
+    }
+
+    #[test]
+    fn idle_latency_line_carries_metrics() {
+        let mut f = EventFormatter::default();
+        let line = only_line(
+            &mut f,
+            &TestEvent::LatencySample {
+                phase: Phase::IdleLatency,
+                during: None,
+                rtt_ms: Some(83.1),
+                ok: true,
+            },
+        );
+        assert_eq!(line.text, "Idle latency: 83.1 ms");
+        assert_eq!(line.metrics, Some(LineMetrics::IdleLatency { ms: 83.1 }));
     }
 }

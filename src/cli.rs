@@ -404,12 +404,15 @@ async fn run_text(args: Cli) -> Result<()> {
     let mut dl_points: Vec<(f64, f64)> = Vec::new();
     let mut ul_points: Vec<(f64, f64)> = Vec::new();
 
+    let mut formatter = crate::event_format::EventFormatter::default();
+
     while let Some(ev) = evt_rx.recv().await {
         // Single source of truth for the per-event line(s). The same
         // formatter feeds the TUI dashboard's Test Activity panel so the two
         // modes can't drift apart.
-        for line in crate::event_format::format_event_lines(&ev) {
-            eprintln!("{}", line);
+        // Text only: the line's numbers feed dashboard visuals, never stderr.
+        for line in formatter.format(&ev) {
+            eprintln!("{}", line.text);
         }
 
         // After printing, capture the data text mode needs locally for the
