@@ -77,12 +77,14 @@ pub struct Cli {
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub auto_save: bool,
 
-    /// Bind to one interface. On Linux and macOS, list interfaces separated
-    /// by commas (en9,en12,en0) to split download and upload workers.
-    /// An exact interface name takes precedence over a list. Repeat
-    /// --interface to select separate interfaces in that case.
-    /// Other tests use the first interface. Windows and BSD bind one source
-    /// address, preferring IPv6 unless -4 selects IPv4.
+    /// Bind all test traffic to a specific network interface (e.g. ens18, eth0).
+    /// On Linux/macOS this uses device binding (SO_BINDTODEVICE / IP_BOUND_IF),
+    /// so both IPv4 and IPv6 destinations stay reachable. On platforms without
+    /// device binding (Windows, the BSDs) it instead binds one of the
+    /// interface's source IPs — a single address family, preferring IPv6; pass
+    /// -4 / -6 to pick the family.
+    /// On Linux/macOS, use a comma-separated list (en9,en12,en0) to split
+    /// download and upload workers across interfaces while other tests use the first.
     #[arg(long)]
     pub interface: Vec<String>,
 
@@ -309,7 +311,6 @@ pub fn build_config(args: &Cli) -> Result<RunConfig> {
         experimental: args.experimental,
         interface: args.interface.first().cloned(),
         additional_interfaces: args.interface.iter().skip(1).cloned().collect(),
-        report_interface_rates: false,
         source_ip: args.source.clone(),
         resolved_bind_ip,
         proxy: args.proxy.clone(),

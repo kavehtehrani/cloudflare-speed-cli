@@ -494,6 +494,10 @@ pub async fn run(args: Cli) -> Result<()> {
                                     }
                                     // Enrich result with network info before storing
                                     let enriched = enrich_result_with_network_info(&r, &state);
+                                    for (row, rates) in state.interfaces.iter_mut().zip(&enriched.interfaces) {
+                                        row.download = Some(rates.download_mbps);
+                                        row.upload = Some(rates.upload_mbps);
+                                    }
                                     state.last_result = Some(enriched.clone());
 
                                     // Emit the same end-of-run summary lines text mode prints into the
@@ -589,8 +593,7 @@ struct RunCtx {
 }
 
 async fn start_run(args: &Cli) -> Result<RunCtx> {
-    let mut cfg = build_config(args)?;
-    cfg.report_interface_rates = true;
+    let cfg = build_config(args)?;
     let (event_tx, event_rx) = mpsc::channel::<TestEvent>(4096);
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<EngineControl>(32);
     let engine = TestEngine::new(cfg);

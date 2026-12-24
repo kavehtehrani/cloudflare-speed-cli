@@ -208,7 +208,7 @@ impl InterfaceRow {
             .enumerate()
             .map(|(index, name)| Self {
                 name: name.clone(),
-                workers: workers / names.len() + usize::from(index < workers % names.len()),
+                workers: crate::model::workers_for_interface(workers, names.len(), index),
                 ..Self::default()
             })
             .collect()

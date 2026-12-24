@@ -380,6 +380,8 @@ pub fn show_history(area: Rect, f: &mut Frame, state: &mut UiState) {
         // Format interface and network names, truncating if needed
         let interface = if state.hide_network_info {
             crate::tui::state::REDACTED_PLACEHOLDER
+        } else if !r.interfaces.is_empty() {
+            "Combined"
         } else {
             r.interface_name.as_deref().unwrap_or("-")
         };
@@ -554,6 +556,8 @@ pub fn draw_history_detail(area: Rect, f: &mut Frame, state: &mut UiState) {
     if let Some(result) = selected_run.map(|i| &state.history.runs[i]) {
         let net_label = if state.hide_network_info {
             crate::tui::state::REDACTED_PLACEHOLDER
+        } else if !result.interfaces.is_empty() {
+            result.interface_name.as_deref().unwrap_or("Combined")
         } else {
             result.network_name.as_deref().unwrap_or("Unknown Network")
         };

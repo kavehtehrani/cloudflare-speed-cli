@@ -87,27 +87,21 @@ struct InterfaceCounter {
     bytes: Arc<AtomicU64>,
     previous: u64,
     sum_mbps: f64,
+    rates: Vec<f64>,
 }
 
 struct TransferCounters {
     interfaces: Vec<InterfaceCounter>,
-    ticks: usize,
 }
 
 impl TransferCounters {
     fn for_run(cfg: &RunConfig) -> Self {
-        let count = if cfg.report_interface_rates {
-            cfg.additional_interfaces.len() + 1
-        } else {
-            1
-        };
-        Self::new(count)
+        Self::new(cfg.additional_interfaces.len() + 1)
     }
 
     fn new(count: usize) -> Self {
         Self {
             interfaces: (0..count).map(|_| InterfaceCounter::default()).collect(),
-            ticks: 0,
         }
     }
 
@@ -132,33 +126,54 @@ impl TransferCounters {
         let seconds = elapsed.as_secs_f64().max(1e-9);
         let mut total = 0;
         let mut previous_total = 0;
-        let mut increases = 0;
         let mut averages = Vec::new();
-        self.ticks += 1;
         let multi = self.interfaces.len() > 1;
         for counter in &mut self.interfaces {
             let bytes = counter.bytes.load(Ordering::Relaxed);
             total += bytes;
             previous_total += counter.previous;
             if multi {
-                let change = bytes.saturating_sub(counter.previous);
-                increases += change;
-                averages.push(change as f64);
+                // A failed upload reverses bytes on this interface alone.
+                let delta = i128::from(bytes) - i128::from(counter.previous);
+                let mbps = delta as f64 / seconds * 8.0 / 1_000_000.0;
+                counter.rates.push(mbps);
+                counter.sum_mbps += mbps;
+                averages.push(counter.sum_mbps.max(0.0) / counter.rates.len() as f64);
             }
             counter.previous = bytes;
         }
-
-        // Apply upload rollbacks before clamping the combined change to zero.
         let delta = total.saturating_sub(previous_total);
-        if multi {
-            // Divide the net increase among advancing interfaces in proportion to their bytes.
-            let share = delta as f64 / increases.max(1) as f64;
-            for (counter, value) in self.interfaces.iter_mut().zip(&mut averages) {
-                counter.sum_mbps += *value * share / seconds * 8.0 / 1_000_000.0;
-                *value = counter.sum_mbps / self.ticks as f64;
-            }
-        }
         (total, delta as f64 / seconds, averages)
+    }
+
+    fn summarize(
+        &self,
+        samples: &[(Duration, u64)],
+        mbps_samples: &[f64],
+        duration: Duration,
+    ) -> (ThroughputSummary, Vec<f64>) {
+        let (bytes, window, steady) = steady_state_view(samples, mbps_samples, duration)
+            .unwrap_or_else(|| (self.total(), duration, mbps_samples));
+        let mut summary = throughput_summary(bytes, window, steady);
+        if self.interfaces.len() == 1 {
+            return (summary, Vec::new());
+        }
+
+        // Use the same suffix of ticks, including the whole-phase fallback.
+        // A rollback can cross the ramp boundary. Clamp each interface only
+        // after averaging, so it never subtracts from another interface.
+        let start = mbps_samples.len() - steady.len();
+        let rates: Vec<_> = self
+            .interfaces
+            .iter()
+            .map(|counter| {
+                let ticks = &counter.rates[start..];
+                ticks.iter().sum::<f64>().max(0.0) / ticks.len().max(1) as f64
+            })
+            .collect();
+        summary.mbps = rates.iter().sum();
+        summary.mean_mbps = Some(summary.mbps);
+        (summary, rates)
     }
 }
 
@@ -202,13 +217,11 @@ pub async fn run_download_with_loaded_latency(
     event_tx: &mpsc::Sender<TestEvent>,
     paused: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
-) -> Result<(ThroughputSummary, LatencySummary)> {
+) -> Result<(ThroughputSummary, LatencySummary, Vec<f64>)> {
     // A cancel that arrived before this phase: don't spawn workers at all.
     if cancel.load(Ordering::Relaxed) {
-        return Ok((
-            throughput_summary(0, Duration::ZERO, &[]),
-            LatencySummary::failed(),
-        ));
+        let (summary, rates) = TransferCounters::for_run(cfg).summarize(&[], &[], Duration::ZERO);
+        return Ok((summary, LatencySummary::failed(), rates));
     }
     let stop = Arc::new(AtomicBool::new(false));
     let mut counters = TransferCounters::for_run(cfg);
@@ -347,8 +360,6 @@ pub async fn run_download_with_loaded_latency(
     stop.store(true, Ordering::Relaxed);
     let workers = finish_workers(handles, cfg, Phase::Download, &cancel).await;
 
-    let duration = active;
-    let bytes_total = counters.total();
     let error_count = errors.load(Ordering::Relaxed);
     if error_count > 0 {
         event_tx
@@ -358,9 +369,7 @@ pub async fn run_download_with_loaded_latency(
             .await
             .ok();
     }
-    let (bytes, window, steady_mbps) = steady_state_view(&samples, &mbps_samples, duration)
-        .unwrap_or((bytes_total, duration, &mbps_samples[..]));
-    let dl = throughput_summary(bytes, window, steady_mbps);
+    let (dl, rates) = counters.summarize(&samples, &mbps_samples, active);
 
     // Wait for latency results with a timeout to prevent indefinite hangs
     let loaded_latency = tokio::time::timeout(Duration::from_secs(30), lat_rx.recv())
@@ -372,7 +381,7 @@ pub async fn run_download_with_loaded_latency(
     let _ = lat_handle.await;
 
     workers?;
-    Ok((dl, loaded_latency))
+    Ok((dl, loaded_latency, rates))
 }
 
 pub async fn run_upload_with_loaded_latency(
@@ -381,13 +390,11 @@ pub async fn run_upload_with_loaded_latency(
     event_tx: &mpsc::Sender<TestEvent>,
     paused: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
-) -> Result<(ThroughputSummary, LatencySummary)> {
+) -> Result<(ThroughputSummary, LatencySummary, Vec<f64>)> {
     // A cancel that arrived before this phase: don't spawn workers at all.
     if cancel.load(Ordering::Relaxed) {
-        return Ok((
-            throughput_summary(0, Duration::ZERO, &[]),
-            LatencySummary::failed(),
-        ));
+        let (summary, rates) = TransferCounters::for_run(cfg).summarize(&[], &[], Duration::ZERO);
+        return Ok((summary, LatencySummary::failed(), rates));
     }
     let stop = Arc::new(AtomicBool::new(false));
     let mut counters = TransferCounters::for_run(cfg);
@@ -559,8 +566,6 @@ pub async fn run_upload_with_loaded_latency(
     stop.store(true, Ordering::Relaxed);
     let workers = finish_workers(handles, cfg, Phase::Upload, &cancel).await;
 
-    let duration = active;
-    let bytes_total = counters.total();
     let error_count = errors.load(Ordering::Relaxed);
     if error_count > 0 {
         event_tx
@@ -570,9 +575,7 @@ pub async fn run_upload_with_loaded_latency(
             .await
             .ok();
     }
-    let (bytes, window, steady_mbps) = steady_state_view(&samples, &mbps_samples, duration)
-        .unwrap_or((bytes_total, duration, &mbps_samples[..]));
-    let up = throughput_summary(bytes, window, steady_mbps);
+    let (up, rates) = counters.summarize(&samples, &mbps_samples, active);
 
     // Wait for latency results with a timeout to prevent indefinite hangs
     let loaded_latency = tokio::time::timeout(Duration::from_secs(30), lat_rx.recv())
@@ -584,7 +587,7 @@ pub async fn run_upload_with_loaded_latency(
     let _ = lat_handle.await;
 
     workers?;
-    Ok((up, loaded_latency))
+    Ok((up, loaded_latency, rates))
 }
 
 #[cfg(test)]
@@ -613,7 +616,31 @@ mod tests {
     }
 
     #[test]
-    fn failed_upload_matches_shared_counter_across_interfaces() {
+    fn interface_means_use_the_combined_window_and_short_run_fallback() {
+        let mut counters = TransferCounters::new(2);
+        let mut samples = Vec::new();
+        let mut mbps = Vec::new();
+        for (i, (a, b)) in [(1, 1), (2, 6), (4, 2)].into_iter().enumerate() {
+            counters.worker(0).fetch_add(a * 125_000, Ordering::Relaxed);
+            counters.worker(1).fetch_add(b * 125_000, Ordering::Relaxed);
+            let (bytes, bps, _) = counters.sample(secs(1));
+            samples.push((secs(i as u64 + 1), bytes));
+            mbps.push(bps * 8.0 / 1_000_000.0);
+            if i == 0 {
+                let (short, rates) = counters.summarize(&samples, &mbps, secs(1));
+                assert_eq!(rates, [1.0, 1.0]);
+                assert_eq!(short.mbps, 2.0);
+            }
+        }
+        let (summary, rates) = counters.summarize(&samples, &mbps, secs(3));
+        assert_eq!(rates, [3.0, 4.0]);
+        assert_eq!(summary.mbps, 7.0);
+        assert_eq!(summary.mean_mbps, Some(7.0));
+        assert_eq!(summary.duration_ms, 2000);
+    }
+
+    #[test]
+    fn failed_upload_only_reverses_the_interface_that_failed() {
         for (sent, expected_rate) in [(375_000, 125_000.0), (250_000, 0.0), (125_000, 0.0)] {
             let mut shared = TransferCounters::new(1);
             let mut split = TransferCounters::new(2);
@@ -630,7 +657,14 @@ mod tests {
             assert_eq!((total, rate), (sent, expected_rate));
             let (bytes, combined, averages) = split.sample(interval);
             assert_eq!((bytes, combined), (total, rate));
-            assert_eq!(averages.iter().sum::<f64>(), (2.0 + rate * 8e-6) / 2.0);
+            assert_eq!(averages, [0.0, sent as f64 / 250_000.0]);
+            let (summary, rates) = split.summarize(
+                &[(interval, 250_000), (interval * 2, sent)],
+                &[2.0, combined * 8e-6],
+                interval * 2,
+            );
+            assert_eq!(rates, [0.0, sent as f64 / 125_000.0]);
+            assert_eq!(summary.mbps, rates[1]);
         }
     }
 
