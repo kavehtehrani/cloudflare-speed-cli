@@ -8,11 +8,11 @@ use crate::model::RunConfig;
 pub struct CloudflareClient {
     pub base_url: Url,
     pub meas_id: String,
-    pub http: reqwest::Client,
+    http: Vec<reqwest::Client>,
 }
 
 impl CloudflareClient {
-    /// Build the shared HTTP client for the run.
+    /// Build one client per interface or one client with the default binding.
     ///
     /// `family` is the effective IP-version restriction (see
     /// [`super::network_bind::resolve_ip_family`]). When set, DNS resolution
@@ -32,14 +32,7 @@ impl CloudflareClient {
 
         use super::network_bind;
 
-        let mut builder = reqwest::Client::builder()
-            .user_agent(cfg.user_agent.clone())
-            .default_headers(default_headers)
-            .timeout(Duration::from_secs(30))
-            .connect_timeout(crate::constants::HTTP_CONNECT_TIMEOUT)
-            .tcp_keepalive(Duration::from_secs(15));
-
-        builder = network_bind::apply_bind(builder, cfg.interface.as_deref(), cfg.resolved_bind_ip);
+        let mut resolved = None;
 
         // Pin DNS resolution to the requested family for --ipv4-only /
         // --ipv6-only. A proxy resolves the target itself, so the override
@@ -49,7 +42,7 @@ impl CloudflareClient {
             if cfg.proxy.is_some() {
                 // Only warn for an explicitly requested family. A family merely
                 // implied by --source/--interface is already pinned by the
-                // local socket bind above, so there is nothing to caveat.
+                // local socket bind, so there is nothing to caveat.
                 if cfg.ipv4_only || cfg.ipv6_only {
                     eprintln!(
                         "Warning: {} can't be enforced on the throughput test when routing through a proxy; the proxy selects the address family to the target.",
@@ -59,25 +52,50 @@ impl CloudflareClient {
             } else if let Some(host) = base_url.host_str() {
                 let port = base_url.port_or_known_default().unwrap_or(443);
                 let addrs = network_bind::resolve_addrs_for_family(host, port, family).await?;
-                builder = builder.resolve_to_addrs(host, &addrs);
+                resolved = Some((host, addrs));
             }
         }
 
-        // Load custom certificate if provided
-        if let Some(ref cert_path) = cfg.certificate_path {
-            let cert = super::cert::load_reqwest_certificate(cert_path)?;
-            builder = builder.add_root_certificate(cert);
+        let cert = cfg
+            .certificate_path
+            .as_deref()
+            .map(super::cert::load_reqwest_certificate)
+            .transpose()?;
+
+        let interfaces = std::iter::once(cfg.interface.as_deref()).chain(
+            cfg.additional_interfaces
+                .iter()
+                .map(|name| Some(name.as_str())),
+        );
+        let mut http = Vec::new();
+        for interface in interfaces {
+            let mut builder = reqwest::Client::builder()
+                .user_agent(cfg.user_agent.clone())
+                .default_headers(default_headers.clone())
+                .timeout(Duration::from_secs(30))
+                .connect_timeout(crate::constants::HTTP_CONNECT_TIMEOUT)
+                .tcp_keepalive(Duration::from_secs(15));
+
+            builder = network_bind::apply_bind(builder, interface, cfg.resolved_bind_ip);
+            if let Some((host, addrs)) = &resolved {
+                builder = builder.resolve_to_addrs(host, addrs);
+            }
+            if let Some(cert) = &cert {
+                builder = builder.add_root_certificate(cert.clone());
+            }
+            builder = network_bind::apply_proxy(builder, cfg.proxy.as_deref())?;
+            http.push(builder.build().context("failed to build http client")?);
         }
-
-        builder = network_bind::apply_proxy(builder, cfg.proxy.as_deref())?;
-
-        let http = builder.build().context("failed to build http client")?;
 
         Ok(Self {
             base_url,
             meas_id: cfg.meas_id.clone(),
             http,
         })
+    }
+
+    pub fn worker_clients(&self, count: usize) -> impl Iterator<Item = &reqwest::Client> {
+        self.http.iter().cycle().take(count)
     }
 
     pub fn down_url(&self) -> Url {
@@ -105,8 +123,7 @@ impl CloudflareClient {
         }
 
         let start = std::time::Instant::now();
-        let resp = self
-            .http
+        let resp = self.http[0]
             .get(url)
             .timeout(Duration::from_millis(timeout_ms))
             .send()
@@ -228,7 +245,7 @@ pub async fn fetch_meta_from_response(client: &CloudflareClient) -> Result<serde
         .append_pair("bytes", "0")
         .append_pair("measId", &client.meas_id);
 
-    let resp = client.http.get(url).send().await?;
+    let resp = client.http[0].get(url).send().await?;
 
     Ok(client.extract_meta_from_response(&resp))
 }
@@ -237,7 +254,7 @@ pub async fn fetch_meta(client: &CloudflareClient) -> Result<serde_json::Value> 
     let mut url = client.base_url.join("/meta").context("join /meta")?;
     // Try with measId parameter
     url.query_pairs_mut().append_pair("measId", &client.meas_id);
-    let v: serde_json::Value = client.http.get(url).send().await?.json().await?;
+    let v: serde_json::Value = client.http[0].get(url).send().await?.json().await?;
     Ok(v)
 }
 
@@ -247,7 +264,7 @@ pub async fn fetch_trace(client: &CloudflareClient) -> Result<serde_json::Value>
         .base_url
         .join("/cdn-cgi/trace")
         .context("join /cdn-cgi/trace")?;
-    let text = client.http.get(url).send().await?.text().await?;
+    let text = client.http[0].get(url).send().await?.text().await?;
 
     let mut meta = serde_json::Map::new();
     for line in text.lines() {
@@ -290,7 +307,7 @@ pub async fn fetch_locations(client: &CloudflareClient) -> Result<serde_json::Va
         .base_url
         .join("/locations")
         .context("join /locations")?;
-    let v: serde_json::Value = client.http.get(url).send().await?.json().await?;
+    let v: serde_json::Value = client.http[0].get(url).send().await?.json().await?;
     Ok(v)
 }
 
@@ -356,4 +373,24 @@ pub fn map_colo_to_server(locations: &serde_json::Value, colo: &str) -> Option<S
 
     // Just return the colo code if no location data available
     Some(colo.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[tokio::test]
+    async fn assigns_workers_in_order_and_wraps_to_the_first_client() {
+        let args = crate::cli::Cli::parse_from(["speed"]);
+        let mut cfg = crate::cli::build_config(&args).unwrap();
+        cfg.interface = Some("first".into());
+        cfg.additional_interfaces = vec!["second".into(), "third".into()];
+        let client = CloudflareClient::new(&cfg, None).await.unwrap();
+        let workers: Vec<_> = client.worker_clients(5).collect();
+        assert_eq!(workers.len(), 5);
+        for (worker, index) in workers.into_iter().zip([0, 1, 2, 0, 1]) {
+            assert!(std::ptr::eq(worker, &client.http[index]));
+        }
+    }
 }

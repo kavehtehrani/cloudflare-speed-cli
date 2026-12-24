@@ -97,6 +97,7 @@ pub async fn run(args: Cli) -> Result<()> {
     let mut state = UiState {
         phase: Phase::IdleLatency,
         auto_save: args.auto_save,
+        interfaces: state::InterfaceRow::for_run(&args.interface, args.concurrency),
         comments: args.comments.clone(),
         hide_network_info: args.hide_network_info,
         ..Default::default()
@@ -495,6 +496,10 @@ pub async fn run(args: Cli) -> Result<()> {
                                     }
                                     // Enrich result with network info before storing
                                     let enriched = enrich_result_with_network_info(&r, &state);
+                                    for (row, rates) in state.interfaces.iter_mut().zip(&enriched.interfaces) {
+                                        row.download = Some(rates.download_mbps);
+                                        row.upload = Some(rates.upload_mbps);
+                                    }
                                     state.last_result = Some(enriched.clone());
 
                                     // Emit the same end-of-run summary lines text mode prints into the
@@ -750,7 +755,15 @@ fn apply_event(state: &mut UiState, ev: TestEvent) {
             phase,
             bytes_total,
             bps_instant,
+            interface_avg_mbps,
         } => {
+            for (row, rate) in state.interfaces.iter_mut().zip(interface_avg_mbps) {
+                match phase {
+                    Phase::Download => row.download = Some(rate),
+                    Phase::Upload => row.upload = Some(rate),
+                    _ => {}
+                }
+            }
             let mbps = (bps_instant * 8.0) / 1_000_000.0;
             let t = state.run_start.elapsed().as_secs_f64();
             match phase {
@@ -1241,5 +1254,55 @@ fn draw(area: Rect, f: &mut ratatui::Frame, state: &mut UiState) {
         i if Some(i) == traceroute_idx => traceroute::draw_traceroute(chunks[1], f, state),
         i if i == charts_idx => draw_charts(chunks[1], f, state),
         _ => draw_help(chunks[1], f),
+    }
+}
+
+#[cfg(test)]
+mod interface_tests {
+    use super::*;
+
+    #[test]
+    fn preserves_download_during_upload_and_clears_both_on_restart() {
+        let mut state = UiState {
+            interfaces: state::InterfaceRow::for_run(
+                &["en9".into(), "en12".into(), "en0".into()],
+                5,
+            ),
+            ..UiState::default()
+        };
+        let tick = |phase, rates| TestEvent::ThroughputTick {
+            phase,
+            bytes_total: 0,
+            bps_instant: 0.0,
+            interface_avg_mbps: rates,
+        };
+        apply_event(&mut state, tick(Phase::Download, vec![10., 20., 30.]));
+        assert_eq!(state.interfaces[1].upload, None);
+        apply_event(&mut state, tick(Phase::Upload, vec![3., 2., 1.]));
+        let rows: Vec<_> = state
+            .interfaces
+            .iter()
+            .map(|row| (row.name.as_str(), row.workers, row.download, row.upload))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("en9", 2, Some(10.), Some(3.)),
+                ("en12", 2, Some(20.), Some(2.)),
+                ("en0", 1, Some(30.), Some(1.)),
+            ]
+        );
+        state.reset_for_new_run();
+        assert_eq!(state.interfaces.len(), 3);
+        assert!(state
+            .interfaces
+            .iter()
+            .all(|row| row.download.is_none() && row.upload.is_none()));
+    }
+
+    #[test]
+    fn single_interface_and_default_runs_omit_the_panel() {
+        assert!(state::InterfaceRow::for_run(&["en0".into()], 6).is_empty());
+        assert!(state::InterfaceRow::for_run(&[], 6).is_empty());
     }
 }

@@ -83,8 +83,10 @@ pub struct Cli {
     /// device binding (Windows, the BSDs) it instead binds one of the
     /// interface's source IPs — a single address family, preferring IPv6; pass
     /// -4 / -6 to pick the family.
+    /// On Linux/macOS, use a comma-separated list (en9,en12,en0) to split
+    /// download and upload workers across interfaces while other tests use the first.
     #[arg(long)]
-    pub interface: Option<String>,
+    pub interface: Vec<String>,
 
     /// Bind all test traffic to a specific source IP address (e.g. 192.168.10.5).
     /// Constrains the test to that address's family (IPv4 or IPv6). Mutually
@@ -146,7 +148,23 @@ pub struct Cli {
     pub export_all_csv: Option<std::path::PathBuf>,
 }
 
+impl Cli {
+    fn resolve_interfaces(mut self, exists: impl Fn(&str) -> bool) -> Self {
+        let mut names = Vec::new();
+        for value in self.interface {
+            if value.contains(',') && !exists(&value) {
+                names.extend(value.split(',').map(str::to_owned));
+            } else {
+                names.push(value);
+            }
+        }
+        self.interface = names;
+        self
+    }
+}
+
 pub async fn run(args: Cli) -> Result<()> {
+    let args = args.resolve_interfaces(crate::engine::network_bind::interface_exists);
     if let Some(p) = args.export_all_csv.as_deref() {
         let (all, skipped) = crate::storage::load_all_with_skipped()?;
         crate::storage::export_all_csv(p, &all)?;
@@ -219,6 +237,30 @@ pub fn build_config(args: &Cli) -> Result<RunConfig> {
     // validated up front. `None` = unrestricted.
     let family = network_bind::resolve_ip_family(args.ipv4_only, args.ipv6_only, None)?;
 
+    if args.interface.len() > 1 {
+        let mut seen = std::collections::HashSet::new();
+        for iface in &args.interface {
+            anyhow::ensure!(seen.insert(iface), "Specify interface '{iface}' only once");
+        }
+        anyhow::ensure!(
+            network_bind::device_binding_supported(),
+            "Multiple interfaces require Linux or macOS"
+        );
+        anyhow::ensure!(
+            args.concurrency >= args.interface.len(),
+            "Set --concurrency to at least {} to use every interface",
+            args.interface.len()
+        );
+    }
+    for iface in &args.interface {
+        anyhow::ensure!(!iface.is_empty(), "Provide a name for each interface");
+        anyhow::ensure!(
+            network_bind::interface_exists(iface),
+            "Interface '{}' not found or has no addresses",
+            iface
+        );
+    }
+
     // Bind resolution (--source and --interface are mutually exclusive at the
     // CLI). --source pins a specific local IP. --interface uses device binding
     // (SO_BINDTODEVICE / IP_BOUND_IF) where available, which keeps the run
@@ -231,13 +273,7 @@ pub fn build_config(args: &Cli) -> Result<RunConfig> {
     // screen, where stray stderr writes corrupt the display.
     let resolved_bind_ip = if let Some(src) = args.source.as_deref() {
         Some(src.parse().context("Invalid source IP address format")?)
-    } else if let Some(iface) = args.interface.as_deref() {
-        if !network_bind::interface_exists(iface) {
-            return Err(anyhow::anyhow!(
-                "Interface '{}' not found or has no addresses",
-                iface
-            ));
-        }
+    } else if let Some(iface) = args.interface.first() {
         if network_bind::device_binding_supported() {
             None
         } else {
@@ -273,7 +309,8 @@ pub fn build_config(args: &Cli) -> Result<RunConfig> {
         probe_timeout_ms: args.probe_timeout_ms,
         user_agent: format!("cloudflare-speed-cli/{}", env!("CARGO_PKG_VERSION")),
         experimental: args.experimental,
-        interface: args.interface.clone(),
+        interface: args.interface.first().cloned(),
+        additional_interfaces: args.interface.iter().skip(1).cloned().collect(),
         source_ip: args.source.clone(),
         resolved_bind_ip,
         proxy: args.proxy.clone(),
@@ -296,6 +333,12 @@ pub fn build_config(args: &Cli) -> Result<RunConfig> {
 pub fn bind_notice(cfg: &RunConfig) -> Option<String> {
     // --source and --interface are mutually exclusive, so at most one applies.
     match (cfg.interface.as_deref(), cfg.resolved_bind_ip) {
+        (Some(first), None) if !cfg.additional_interfaces.is_empty() => Some(format!(
+            "Download and upload interfaces: {}, {}. Other tests use {}.",
+            first,
+            cfg.additional_interfaces.join(", "),
+            first
+        )),
         // Device binding: no pinned IP, the OS sources per family.
         (Some(iface), None) => Some(format!(
             "Binding sockets to interface {} (device binding; dual-stack preserved)",
@@ -501,4 +544,66 @@ fn handle_exports(args: &Cli, result: &crate::model::RunResult) -> Result<()> {
         crate::storage::export_csv(p, result)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_interface_name_takes_precedence_over_a_comma_list() {
+        let exists = |name: &str| matches!(name, "wan,backup" | "wan" | "backup");
+        let literal =
+            Cli::parse_from(["speed", "--interface", "wan,backup"]).resolve_interfaces(exists);
+        assert_eq!(literal.interface, ["wan,backup"]);
+
+        let separate = Cli::parse_from(["speed", "--interface", "wan", "--interface", "backup"])
+            .resolve_interfaces(exists);
+        assert_eq!(separate.interface, ["wan", "backup"]);
+    }
+
+    #[test]
+    fn rejects_repeated_interfaces() {
+        for args in [
+            vec!["speed", "--interface", "en0,en1,en0"],
+            vec!["speed", "--interface", "en0", "--interface", "en0"],
+        ] {
+            let args = Cli::parse_from(args).resolve_interfaces(|_| false);
+            let err = build_config(&args).unwrap_err();
+            assert_eq!(err.to_string(), "Specify interface 'en0' only once");
+        }
+    }
+
+    #[test]
+    fn parses_interfaces_in_order_and_rejects_source() {
+        let args = ["speed", "--interface", "en9,en12,en0"];
+        let parsed = Cli::parse_from(args).resolve_interfaces(|_| false);
+        assert_eq!(parsed.interface, ["en9", "en12", "en0"]);
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--source", "127.0.0.1"])).is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn validates_later_interfaces_and_worker_count() {
+        let first = if cfg!(target_os = "linux") {
+            "lo"
+        } else {
+            "lo0"
+        };
+        let mut args = Cli::parse_from([
+            "speed",
+            "--interface",
+            &format!("{first},missing_iface_xyz"),
+        ])
+        .resolve_interfaces(crate::engine::network_bind::interface_exists);
+        assert!(build_config(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("missing_iface_xyz"));
+        args.concurrency = 1;
+        assert!(build_config(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("--concurrency"));
+    }
 }

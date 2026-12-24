@@ -408,6 +408,49 @@ mod tests {
     }
 
     #[test]
+    fn history_distinguishes_combined_runs_from_single_interface_runs() {
+        let dir = test_dir("interfaces");
+        let network = crate::network::NetworkInfo {
+            interface_name: Some("en9".into()),
+            network_name: Some("wired".into()),
+            is_wireless: Some(false),
+            interface_mac: Some("00:11:22:33:44:55".into()),
+            local_ipv4: Some("192.0.2.1".into()),
+            local_ipv6: Some("2001:db8::1".into()),
+        };
+        let single =
+            crate::network::enrich_result(&run_at("2026-01-01T00:00:00Z", "old"), &network);
+        assert!(serde_json::to_value(&single)
+            .unwrap()
+            .get("interfaces")
+            .is_none());
+        save_run_to(&dir, &single).unwrap();
+
+        let mut multi = run_at("2026-01-02T00:00:00Z", "new");
+        multi.download.mbps = 12.0;
+        multi.upload.mbps = 5.0;
+        let rows = serde_json::json!([
+            {"name":"en9", "workers":2, "download_mbps":8.0, "upload_mbps":3.0},
+            {"name":"en12", "workers":1, "download_mbps":4.0, "upload_mbps":2.0}
+        ]);
+        multi.interfaces = serde_json::from_value(rows.clone()).unwrap();
+        save_run_to(&dir, &crate::network::enrich_result(&multi, &network)).unwrap();
+        let (runs, skipped) = load_runs_from(&dir, 10).unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(runs.len(), 2);
+        let combined = &runs[0];
+        assert_eq!(combined.interface_name.as_deref(), Some("en9,en12"));
+        assert_eq!(serde_json::to_value(combined).unwrap()["interfaces"], rows);
+        assert!(combined.network_name.is_none() && combined.is_wireless.is_none());
+        assert!(combined.interface_mac.is_none());
+        assert!(combined.local_ipv4.is_none() && combined.local_ipv6.is_none());
+        assert!(runs[1].interfaces.is_empty());
+        assert_eq!(runs[1].interface_name.as_deref(), Some("en9"));
+        assert_eq!(runs[1].interface_mac, network.interface_mac);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn csv_row_includes_p95_p99_columns() {
         let mut r = empty_run_result();
         r.timestamp_utc = "2026-01-01T00:00:00Z".into();
