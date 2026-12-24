@@ -1,5 +1,6 @@
 //! Traceroute tab rendering.
 
+use crate::tui::bar::horizontal_bar;
 use crate::tui::state::UiState;
 use ratatui::{
     layout::Rect,
@@ -56,7 +57,7 @@ pub fn draw_traceroute(area: Rect, f: &mut Frame, state: &UiState) {
         let host_field = pad_or_truncate(&host_or_ip, HOST_WIDTH);
         let rtt_field = format_rtts(hop);
         let bar = match min_rtt(hop) {
-            Some(v) => bar_for_rtt(v, max_min_rtt, BAR_WIDTH),
+            Some(v) => horizontal_bar(v, max_min_rtt, BAR_WIDTH),
             None => String::new(),
         };
         lines.push(Line::from(vec![
@@ -119,75 +120,5 @@ fn pad_or_truncate(s: &str, width: usize) -> String {
     } else {
         let truncated: String = s.chars().take(width - 1).collect();
         format!("{}\u{2026}", truncated)
-    }
-}
-
-/// Render a horizontal bar for an RTT value.
-///
-/// `value` is this hop's min RTT in ms, `max` is the largest min RTT across
-/// all rendered hops, and `width` is the cell budget. Uses Unicode 1/8 block
-/// characters for sub-cell granularity. Returns an empty string when `value`
-/// is non-positive or `max` is non-positive.
-pub(super) fn bar_for_rtt(value: f64, max: f64, width: usize) -> String {
-    if value <= 0.0 || max <= 0.0 || width == 0 {
-        return String::new();
-    }
-    let total_steps = (width as f64) * 8.0;
-    let filled_steps = ((value / max) * total_steps).round() as usize;
-    let filled_steps = filled_steps.min(width * 8);
-    let full_cells = filled_steps / 8;
-    let remainder = filled_steps % 8;
-    let partials = [
-        '\u{258F}', '\u{258E}', '\u{258D}', '\u{258C}', '\u{258B}', '\u{258A}', '\u{2589}',
-        '\u{2588}',
-    ];
-    let mut out = String::with_capacity(width * 4);
-    for _ in 0..full_cells {
-        out.push('\u{2588}');
-    }
-    if remainder > 0 && full_cells < width {
-        out.push(partials[remainder - 1]);
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bar_zero_value_is_empty() {
-        assert_eq!(bar_for_rtt(0.0, 100.0, 20), "");
-    }
-
-    #[test]
-    fn bar_zero_max_is_empty() {
-        assert_eq!(bar_for_rtt(50.0, 0.0, 20), "");
-    }
-
-    #[test]
-    fn bar_full_value_fills_width() {
-        let bar = bar_for_rtt(100.0, 100.0, 20);
-        assert_eq!(bar.chars().count(), 20);
-        assert!(bar.chars().all(|c| c == '\u{2588}'));
-    }
-
-    #[test]
-    fn bar_half_value_is_half_width() {
-        let bar = bar_for_rtt(50.0, 100.0, 20);
-        assert_eq!(bar.chars().count(), 10);
-    }
-
-    #[test]
-    fn bar_clamps_overlarge_value_to_width() {
-        let bar = bar_for_rtt(500.0, 100.0, 20);
-        assert_eq!(bar.chars().count(), 20);
-    }
-
-    #[test]
-    fn bar_subcell_partial() {
-        let bar = bar_for_rtt(1.0, 16.0, 2);
-        assert_eq!(bar.chars().count(), 1);
-        assert_ne!(bar.chars().next(), Some('\u{2588}'));
     }
 }

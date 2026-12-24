@@ -202,7 +202,10 @@ mod tests {
         assert!(render(&state, 80, 5).contains("Resize"));
 
         state.info = "Upload failed on en12".into();
-        state.text_log.push("Download failed on en9, en12".into());
+        UiState::push_log_line(
+            &mut state.text_log,
+            "Download failed on en9, en12".to_string(),
+        );
         state.hide_network_info = true;
         let hidden = render(&state, 120, 48);
         assert!(hidden.contains("Link 1") && hidden.contains("Link 2"));
