@@ -56,6 +56,9 @@ pnet_packet = "0.35"
 [target.'cfg(not(target_os = "android"))'.dependencies]
 arboard = { version = "3.3", optional = true }
 
+[dev-dependencies]
+tokio = { version = "1.41.1", features = ["test-util"] }
+
 [[bin]]
 name = "cloudflare-speed-cli"
 path = "src/main.rs"

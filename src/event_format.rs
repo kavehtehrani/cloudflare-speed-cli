@@ -260,9 +260,8 @@ fn plain_event_lines(ev: &TestEvent) -> Vec<String> {
     }
 }
 
-fn fmt_throughput(label: &str, values: &[f64]) -> Option<String> {
-    let m = crate::metrics::compute_sample_metrics(values)?;
-    Some(format!(
+fn fmt_throughput(label: &str, m: crate::metrics::SampleMetrics) -> String {
+    format!(
         "{:<width$}avg {:.2} med {:.2} p25 {:.2} p75 {:.2} p95 {:.2} p99 {:.2}",
         format!("{}:", label),
         m.mean,
@@ -272,7 +271,7 @@ fn fmt_throughput(label: &str, values: &[f64]) -> Option<String> {
         m.p95,
         m.p99,
         width = crate::constants::THROUGHPUT_LABEL_WIDTH,
-    ))
+    )
 }
 
 fn fmt_latency(
@@ -336,8 +335,35 @@ pub fn format_result_summary(
         }
     }
 
-    out.extend(fmt_throughput("Download", &y_values(dl_points)));
-    out.extend(fmt_throughput("Upload", &y_values(ul_points)));
+    for (label, points, summary) in [
+        ("Download", dl_points, &result.download),
+        ("Upload", ul_points, &result.upload),
+    ] {
+        if result.interfaces.is_empty() {
+            if let Some(metrics) = crate::metrics::compute_sample_metrics(&y_values(points)) {
+                out.push(fmt_throughput(label, metrics));
+            }
+        } else {
+            // Use the engine's steady-state window for both totals and rows.
+            out.push(fmt_throughput(
+                label,
+                crate::metrics::SampleMetrics {
+                    mean: summary.mbps,
+                    median: summary.median_mbps.unwrap_or(summary.mbps),
+                    p25: summary.p25_mbps.unwrap_or(summary.mbps),
+                    p75: summary.p75_mbps.unwrap_or(summary.mbps),
+                    p95: summary.p95_mbps.unwrap_or(summary.mbps),
+                    p99: summary.p99_mbps.unwrap_or(summary.mbps),
+                },
+            ));
+        }
+    }
+    for row in &result.interfaces {
+        out.push(format!(
+            "{}: workers {}, download {:.2} Mbps, upload {:.2} Mbps",
+            row.name, row.workers, row.download_mbps, row.upload_mbps
+        ));
+    }
     out.extend(fmt_latency(
         "Idle latency",
         idle_lat_samples,
@@ -449,6 +475,7 @@ mod tests {
             phase,
             bytes_total: 0,
             bps_instant: mbps * 1_000_000.0 / 8.0,
+            interface_avg_mbps: Vec::new(),
         }
     }
 

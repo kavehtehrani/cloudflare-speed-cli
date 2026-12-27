@@ -63,6 +63,7 @@ pub(super) fn redact_log_line<'a>(line: &'a str, state: &UiState) -> Cow<'a, str
     .into_iter()
     .flatten()
     .filter(|v| v.len() >= 2 && *v != "-")
+    .chain(state.interfaces.iter().map(|row| row.name.as_str()))
     .collect();
     // Longest-first so e.g. "fe80::1234" isn't half-replaced by a shorter
     // "1234" needle that snuck in.
@@ -218,6 +219,7 @@ pub(super) fn quality_label_color(label: &str) -> Color {
 
 mod compact;
 mod full;
+mod interfaces;
 
 use ratatui::layout::Rect;
 
@@ -229,7 +231,7 @@ pub fn draw_dashboard(area: Rect, f: &mut Frame, state: &UiState) {
     // We need at least ~3 rows for the Network Info / Test Activity row,
     // so fall back to the compact layout below 34 rows. Otherwise the
     // Status panel gets clipped at the bottom.
-    if area.height < 34 {
+    if area.height < 34 + interfaces::height(state) {
         return compact::draw_dashboard_compact(area, f, state);
     }
     full::draw_dashboard_full(area, f, state);

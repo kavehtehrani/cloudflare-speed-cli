@@ -11,6 +11,12 @@ use super::super::state::{UiState, REDACTED_PLACEHOLDER};
 use super::{quality_label_color, show_or_redact, udp_split_bar};
 
 pub fn draw_dashboard_compact(area: Rect, f: &mut Frame, state: &UiState) {
+    let (combined_down, combined_up) = super::interfaces::averages(state);
+    let panel_height = super::interfaces::height(state);
+    if panel_height > 0 && area.height < panel_height + 8 {
+        super::interfaces::draw_below(area, f, state);
+        return;
+    }
     // Split into top (sparklines) and bottom (text boxes)
     let content = Layout::default()
         .direction(Direction::Vertical)
@@ -21,7 +27,7 @@ pub fn draw_dashboard_compact(area: Rect, f: &mut Frame, state: &UiState) {
     let top_row = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)].as_ref())
-        .split(content[0]);
+        .split(super::interfaces::draw_below(content[0], f, state));
 
     // Download sparkline with speed in title (numbers colored green)
     f.render_widget(
@@ -37,7 +43,10 @@ pub fn draw_dashboard_compact(area: Rect, f: &mut Frame, state: &UiState) {
                         ),
                         Span::raw(" / avg "),
                         Span::styled(
-                            format!("{:.0}", state.throughput.dl_avg_mbps),
+                            format!(
+                                "{:.0}",
+                                combined_down.unwrap_or(state.throughput.dl_avg_mbps)
+                            ),
                             Style::default().fg(Color::Green),
                         ),
                         Span::raw(" Mbps)"),
@@ -62,7 +71,7 @@ pub fn draw_dashboard_compact(area: Rect, f: &mut Frame, state: &UiState) {
                         ),
                         Span::raw(" / avg "),
                         Span::styled(
-                            format!("{:.0}", state.throughput.ul_avg_mbps),
+                            format!("{:.0}", combined_up.unwrap_or(state.throughput.ul_avg_mbps)),
                             Style::default().fg(Color::Cyan),
                         ),
                         Span::raw(" Mbps)"),
@@ -164,6 +173,8 @@ pub fn draw_dashboard_compact(area: Rect, f: &mut Frame, state: &UiState) {
         ]),
     ];
 
+    super::interfaces::network_lines(&mut meta_lines, state);
+
     // Only show Certificate line if a certificate is set
     if let Some(ref cert_filename) = state.network.certificate_filename {
         meta_lines.push(Line::from(vec![
@@ -242,7 +253,7 @@ pub fn draw_dashboard_compact(area: Rect, f: &mut Frame, state: &UiState) {
     meta_lines.extend(vec![
         Line::from(vec![
             Span::styled("Info: ", Style::default().fg(Color::Gray)),
-            Span::raw(&state.info),
+            Span::raw(super::interfaces::status(state)),
         ]),
         Line::from(""),
         Line::from("Keys: q quit | r rerun | p pause | s save json | tab switch | ? help"),

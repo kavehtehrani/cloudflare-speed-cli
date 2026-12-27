@@ -191,7 +191,33 @@ pub struct DiagnosticsUi {
     pub traceroute_hops: Vec<TracerouteHop>,
 }
 
+#[derive(Default)]
+pub struct InterfaceRow {
+    pub name: String,
+    pub workers: usize,
+    pub download: Option<f64>,
+    pub upload: Option<f64>,
+}
+
+impl InterfaceRow {
+    pub fn for_run(names: &[String], workers: usize) -> Vec<Self> {
+        if names.len() < 2 {
+            return Vec::new();
+        }
+        names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| Self {
+                name: name.clone(),
+                workers: crate::model::workers_for_interface(workers, names.len(), index),
+                ..Self::default()
+            })
+            .collect()
+    }
+}
+
 pub struct UiState {
+    pub interfaces: Vec<InterfaceRow>,
     pub tab: usize,
     pub paused: bool,
     pub phase: Phase,
@@ -222,6 +248,7 @@ pub const REDACTED_PLACEHOLDER: &str = "[redacted]";
 impl Default for UiState {
     fn default() -> Self {
         Self {
+            interfaces: Vec::new(),
             tab: 0,
             paused: false,
             phase: Phase::IdleLatency,
@@ -348,6 +375,10 @@ impl UiState {
         self.last_result = None;
         self.run_start = std::time::Instant::now();
 
+        for row in &mut self.interfaces {
+            row.download = None;
+            row.upload = None;
+        }
         self.throughput = ThroughputUi::default();
         self.latency = LatencyUi::default();
 

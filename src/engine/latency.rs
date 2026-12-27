@@ -4,8 +4,9 @@ use crate::model::{LatencySummary, Phase, TestEvent};
 use crate::stats::{latency_summary_from_samples, OnlineStats};
 use anyhow::Result;
 use std::sync::{atomic::AtomicBool, Arc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_latency_probes(

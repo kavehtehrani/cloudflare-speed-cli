@@ -10,8 +10,8 @@ pub mod traceroute;
 mod turn_udp;
 
 use crate::model::{
-    DnsSummary, IpVersionComparison, Phase, RunConfig, RunResult, TestEvent, TlsSummary,
-    TracerouteSummary,
+    DnsSummary, InterfaceResult, IpVersionComparison, Phase, RunConfig, RunResult, TestEvent,
+    TlsSummary, TracerouteSummary,
 };
 use anyhow::Result;
 use std::sync::{
@@ -36,6 +36,29 @@ pub enum EngineControl {
     Pause(bool),
     /// Cancel the test entirely
     Cancel,
+}
+
+fn interface_results(
+    cfg: &RunConfig,
+    download: Vec<f64>,
+    upload: Vec<f64>,
+) -> Vec<InterfaceResult> {
+    let count = cfg.additional_interfaces.len() + 1;
+    cfg.interface
+        .iter()
+        .chain(&cfg.additional_interfaces)
+        .zip(download)
+        .zip(upload)
+        .enumerate()
+        .map(
+            |(index, ((name, download_mbps), upload_mbps))| InterfaceResult {
+                name: name.clone(),
+                workers: crate::model::workers_for_interface(cfg.concurrency, count, index),
+                download_mbps,
+                upload_mbps,
+            },
+        )
+        .collect()
 }
 
 pub struct TestEngine {
@@ -368,14 +391,15 @@ impl TestEngine {
             .await
             .ok();
 
-        let (download, loaded_latency_download) = throughput::run_download_with_loaded_latency(
-            &client,
-            &self.cfg,
-            &event_tx,
-            paused.clone(),
-            cancel.clone(),
-        )
-        .await?;
+        let (download, loaded_latency_download, download_rates) =
+            throughput::run_download_with_loaded_latency(
+                &client,
+                &self.cfg,
+                &event_tx,
+                paused.clone(),
+                cancel.clone(),
+            )
+            .await?;
 
         event_tx
             .send(TestEvent::PhaseStarted {
@@ -397,14 +421,15 @@ impl TestEngine {
             .unwrap_or_default()
         });
 
-        let (upload, loaded_latency_upload) = throughput::run_upload_with_loaded_latency(
-            &client,
-            &self.cfg,
-            &event_tx,
-            paused,
-            cancel.clone(),
-        )
-        .await?;
+        let (upload, loaded_latency_upload, upload_rates) =
+            throughput::run_upload_with_loaded_latency(
+                &client,
+                &self.cfg,
+                &event_tx,
+                paused,
+                cancel.clone(),
+            )
+            .await?;
         // Note: PhaseStarted::PacketLoss is emitted from inside the upload function
         // the moment its tick loop ends, so the dashboard can switch immediately
         // without waiting for upload-task drain.
@@ -474,6 +499,7 @@ impl TestEngine {
             idle_latency,
             download,
             upload,
+            interfaces: interface_results(&self.cfg, download_rates, upload_rates),
             loaded_latency_download,
             loaded_latency_upload,
             turn: None,
@@ -499,5 +525,41 @@ impl TestEngine {
             traceroute: traceroute_summary,
             connection_quality: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn interface_results_preserve_order_worker_counts_and_steady_rates() {
+        let args = crate::cli::Cli::parse_from(["speed", "--concurrency", "5"]);
+        let mut cfg = crate::cli::build_config(&args).unwrap();
+        cfg.interface = Some("en9".into());
+        cfg.additional_interfaces = vec!["en12".into(), "en0".into()];
+        let mut result = crate::model::empty_run_result();
+        result.download.mbps = 60.0;
+        result.upload.mbps = 6.0;
+        result.interfaces = interface_results(&cfg, vec![10., 20., 30.], vec![3., 2., 1.]);
+        let lines = crate::event_format::format_result_summary(
+            &result,
+            &[(0., 99.)],
+            &[(0., 99.)],
+            &[],
+            &[],
+            &[],
+        );
+        assert!(lines[0].starts_with("Download: avg 60.00"));
+        assert!(lines[1].starts_with("Upload:   avg 6.00"));
+        assert_eq!(
+            &lines[2..],
+            [
+                "en9: workers 2, download 10.00 Mbps, upload 3.00 Mbps",
+                "en12: workers 2, download 20.00 Mbps, upload 2.00 Mbps",
+                "en0: workers 1, download 30.00 Mbps, upload 1.00 Mbps",
+            ]
+        );
     }
 }

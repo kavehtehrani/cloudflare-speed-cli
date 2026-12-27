@@ -66,7 +66,7 @@ pub struct NetworkInfo {
 /// Gather network interface information based on CLI arguments
 pub fn gather_network_info(args: &Cli) -> NetworkInfo {
     // Determine the interface: explicit --interface, reverse-lookup from --source, or auto-detect
-    let resolved_iface = args.interface.clone().or_else(|| {
+    let resolved_iface = args.interface.first().cloned().or_else(|| {
         args.source
             .as_ref()
             .and_then(|ip| crate::engine::network_bind::get_interface_for_ip(ip))
@@ -744,13 +744,24 @@ pub fn is_link_local_v6(ip: &std::net::Ipv6Addr) -> bool {
 pub fn enrich_result(result: &RunResult, network_info: &NetworkInfo) -> RunResult {
     let mut enriched = result.clone();
 
-    // Add network interface information
-    enriched.interface_name = network_info.interface_name.clone();
-    enriched.network_name = network_info.network_name.clone();
-    enriched.is_wireless = network_info.is_wireless;
-    enriched.interface_mac = network_info.interface_mac.clone();
-    enriched.local_ipv4 = network_info.local_ipv4.clone();
-    enriched.local_ipv6 = network_info.local_ipv6.clone();
+    if result.interfaces.is_empty() {
+        enriched.interface_name = network_info.interface_name.clone();
+        enriched.network_name = network_info.network_name.clone();
+        enriched.is_wireless = network_info.is_wireless;
+        enriched.interface_mac = network_info.interface_mac.clone();
+        enriched.local_ipv4 = network_info.local_ipv4.clone();
+        enriched.local_ipv6 = network_info.local_ipv6.clone();
+    } else {
+        // The probe interface's MAC, addresses and network describe only one link.
+        enriched.interface_name = Some(
+            result
+                .interfaces
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
 
     // Extract metadata from result.meta if available
     if let Some(meta) = result.meta.as_ref() {

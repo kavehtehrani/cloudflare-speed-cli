@@ -44,6 +44,8 @@ pub struct RunConfig {
     pub user_agent: String,
     pub experimental: bool,
     pub interface: Option<String>,
+    #[serde(skip)]
+    pub additional_interfaces: Vec<String>,
     pub source_ip: Option<String>,
     #[serde(skip)]
     pub resolved_bind_ip: Option<IpAddr>,
@@ -95,6 +97,8 @@ pub enum TestEvent {
         phase: Phase,
         bytes_total: u64,
         bps_instant: f64,
+        #[serde(skip)]
+        interface_avg_mbps: Vec<f64>,
     },
     UdpLossProgress {
         sent: u64,
@@ -220,6 +224,19 @@ pub struct ExperimentalUdpSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InterfaceResult {
+    pub name: String,
+    pub workers: usize,
+    pub download_mbps: f64,
+    pub upload_mbps: f64,
+}
+
+/// Workers cycle through interfaces in command-line order.
+pub fn workers_for_interface(workers: usize, count: usize, index: usize) -> usize {
+    workers / count + usize::from(index < workers % count)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunResult {
     #[serde(default)]
     pub version: Option<String>,
@@ -235,6 +252,8 @@ pub struct RunResult {
     pub idle_latency: LatencySummary,
     pub download: ThroughputSummary,
     pub upload: ThroughputSummary,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interfaces: Vec<InterfaceResult>,
     pub loaded_latency_download: LatencySummary,
     pub loaded_latency_upload: LatencySummary,
     pub turn: Option<TurnInfo>,
@@ -322,6 +341,7 @@ pub(crate) fn empty_run_result() -> RunResult {
         colo: None,
         asn: None,
         as_org: None,
+        interfaces: Vec::new(),
         interface_name: None,
         network_name: None,
         is_wireless: None,
