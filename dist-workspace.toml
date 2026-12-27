@@ -17,3 +17,9 @@ targets = [
   "aarch64-apple-darwin",
   "x86_64-pc-windows-msvc",
 ]
+
+# GitHub retired the macos-14 image that dist 0.30.3 picks by default for
+# Apple Silicon, so pin a runner that still exists. dist 0.34.0 defaults to
+# macos-15, so this override can go once cargo-dist-version is bumped.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
