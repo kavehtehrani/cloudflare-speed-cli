@@ -137,8 +137,8 @@ pub fn show_history(area: Rect, f: &mut Frame, state: &mut UiState) {
     if state.history.filter_editing {
         lines.push(Line::from(vec![
             Span::styled("Filter: ", Style::default().fg(Color::Cyan)),
-            Span::styled(&state.history.filter, Style::default().fg(Color::White)),
-            Span::styled("_", Style::default().fg(Color::White)), // cursor
+            Span::raw(&state.history.filter),
+            Span::raw("_"), // cursor
             Span::styled(
                 "  (Enter to apply, Esc to cancel)",
                 Style::default().fg(Color::Gray),
@@ -505,7 +505,7 @@ pub fn show_history(area: Rect, f: &mut Frame, state: &mut UiState) {
                 "No results match filter: ",
                 Style::default().fg(Color::Yellow),
             ),
-            Span::styled(&state.history.filter, Style::default().fg(Color::White)),
+            Span::raw(&state.history.filter),
         ]));
     }
 
@@ -572,10 +572,7 @@ pub fn draw_history_detail(area: Rect, f: &mut Frame, state: &mut UiState) {
     if state.history.detail_search_editing {
         let mut spans = vec![
             Span::styled("Search: ", Style::default().fg(Color::Cyan)),
-            Span::styled(
-                &state.history.detail_search,
-                Style::default().fg(Color::White),
-            ),
+            Span::raw(&state.history.detail_search),
             Span::styled("_", Style::default().fg(Color::Yellow)),
             Span::styled(
                 "  (Enter to confirm, Esc to cancel)",

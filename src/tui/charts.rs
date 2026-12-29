@@ -12,6 +12,18 @@ use std::collections::HashMap;
 use super::state::UiState;
 use crate::model::RunResult;
 
+/// Box, whiskers and caps of the latency box plot. The terminal's default
+/// foreground keeps them readable on both light and dark themes.
+const BOX_OUTLINE: Color = Color::Reset;
+/// Median marker on the latency box plot.
+const MEDIAN_MARKER: Color = Color::Yellow;
+/// Mean marker on the latency box plot.
+const MEAN_MARKER: Color = Color::Cyan;
+/// Half the height of the box and the median/mean markers, in canvas units.
+const BOX_HALF_HEIGHT: f64 = 0.4;
+/// Half the height of the whisker end caps, in canvas units.
+const CAP_HALF_HEIGHT: f64 = 0.2;
+
 /// Helper function to draw a line on a canvas
 pub fn draw_line(
     ctx: &mut ratatui::widgets::canvas::Context,
@@ -74,29 +86,31 @@ pub fn render_box_plot_with_metrics_inside(
             .x_bounds([min_val - 0.5, max_val + 0.5])
             .y_bounds([-1.0, 1.0])
             .paint(move |ctx| {
+                let (lo, hi) = (-BOX_HALF_HEIGHT, BOX_HALF_HEIGHT);
                 if n >= 2 {
                     // Box (Q1 to Q3)
-                    draw_line(ctx, q1, -0.4, q3, -0.4, Color::Reset);
-                    draw_line(ctx, q1, 0.4, q3, 0.4, Color::Reset);
-                    draw_line(ctx, q1, -0.4, q1, 0.4, Color::Reset);
-                    draw_line(ctx, q3, -0.4, q3, 0.4, Color::Reset);
-
-                    // Median
-                    draw_line(ctx, med, -0.4, med, 0.4, Color::Yellow);
-
-                    // Mean
-                    draw_line(ctx, mean, -0.4, mean, 0.4, Color::Cyan);
+                    draw_line(ctx, q1, lo, q3, lo, BOX_OUTLINE);
+                    draw_line(ctx, q1, hi, q3, hi, BOX_OUTLINE);
+                    draw_line(ctx, q1, lo, q1, hi, BOX_OUTLINE);
+                    draw_line(ctx, q3, lo, q3, hi, BOX_OUTLINE);
 
                     // Whiskers
-                    draw_line(ctx, min_val, 0.0, q1, 0.0, Color::Reset);
-                    draw_line(ctx, q3, 0.0, max_val, 0.0, Color::Reset);
+                    draw_line(ctx, min_val, 0.0, q1, 0.0, BOX_OUTLINE);
+                    draw_line(ctx, q3, 0.0, max_val, 0.0, BOX_OUTLINE);
 
                     // Whisker caps
-                    draw_line(ctx, min_val, -0.2, min_val, 0.2, Color::Reset);
-                    draw_line(ctx, max_val, -0.2, max_val, 0.2, Color::Reset);
+                    let (cap_lo, cap_hi) = (-CAP_HALF_HEIGHT, CAP_HALF_HEIGHT);
+                    draw_line(ctx, min_val, cap_lo, min_val, cap_hi, BOX_OUTLINE);
+                    draw_line(ctx, max_val, cap_lo, max_val, cap_hi, BOX_OUTLINE);
+
+                    // Markers go last: a Braille cell holds one color and the
+                    // last line drawn through it wins, so the outline must not
+                    // paint over the median or mean.
+                    draw_line(ctx, med, lo, med, hi, MEDIAN_MARKER);
+                    draw_line(ctx, mean, lo, mean, hi, MEAN_MARKER);
                 } else {
                     // Single sample: just mark the point
-                    draw_line(ctx, med, -0.4, med, 0.4, Color::Yellow);
+                    draw_line(ctx, med, lo, med, hi, MEDIAN_MARKER);
                 }
             });
         f.render_widget(canvas, chart_metrics[0]);
@@ -483,30 +497,75 @@ pub fn draw_charts(area: Rect, f: &mut Frame, state: &UiState) {
     f.render_widget(ul_chart, ul_layout[1]);
 }
 
-#[test]
-fn latency_plot_uses_terminal_foreground_and_colored_markers() {
-    use ratatui::{backend::TestBackend, Terminal};
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{
+        backend::TestBackend,
+        buffer::{Buffer, Cell},
+        Terminal,
+    };
     use std::collections::HashSet;
 
-    let mut terminal = Terminal::new(TestBackend::new(48, 10)).unwrap();
-    let samples = [10.0, 15.0, 20.0, 30.0, 50.0];
-    let frame = terminal
-        .draw(|f| {
-            let title = Line::default();
-            render_box_plot_with_metrics_inside(f, f.area(), &samples, title, None, None, None);
-        })
-        .unwrap();
+    const PLOT_WIDTH: u16 = 48;
+    const PLOT_HEIGHT: u16 = 10;
 
-    // Only the plot uses Braille dots. The border and labels also use the default color.
-    let colors: HashSet<_> = frame
-        .buffer
-        .content()
-        .iter()
-        .filter(|cell| matches!(cell.symbol().chars().next(), Some('\u{2801}'..='\u{28ff}')))
-        .map(|cell| cell.fg)
-        .collect();
-    assert_eq!(
-        colors,
-        HashSet::from([Color::Reset, Color::Yellow, Color::Cyan])
-    );
+    fn render_plot(samples: &[f64]) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(PLOT_WIDTH, PLOT_HEIGHT)).unwrap();
+        terminal
+            .draw(|f| {
+                let title = Line::default();
+                render_box_plot_with_metrics_inside(f, f.area(), samples, title, None, None, None);
+            })
+            .unwrap()
+            .buffer
+            .clone()
+    }
+
+    /// Only the plot uses Braille dots. The border and labels also use the
+    /// default color, so they must be left out of color checks.
+    fn is_plot_cell(cell: &Cell) -> bool {
+        matches!(cell.symbol().chars().next(), Some('\u{2801}'..='\u{28ff}'))
+    }
+
+    /// Foreground colors of the plot cells among `cells`.
+    fn plot_colors<'a>(cells: impl IntoIterator<Item = &'a Cell>) -> HashSet<Color> {
+        cells
+            .into_iter()
+            .filter(|cell| is_plot_cell(cell))
+            .map(|cell| cell.fg)
+            .collect()
+    }
+
+    fn row_cells(buffer: &Buffer, y: u16) -> impl Iterator<Item = &Cell> {
+        let area = buffer.area;
+        (area.left()..area.right()).map(move |x| &buffer[(x, y)])
+    }
+
+    #[test]
+    fn latency_plot_uses_terminal_foreground_and_colored_markers() {
+        let buffer = render_plot(&[10.0, 15.0, 20.0, 30.0, 50.0]);
+
+        assert_eq!(
+            plot_colors(buffer.content()),
+            HashSet::from([BOX_OUTLINE, MEDIAN_MARKER, MEAN_MARKER])
+        );
+    }
+
+    #[test]
+    fn latency_plot_markers_stay_on_top_of_whiskers() {
+        // Every quartile is 20, so both whiskers end on the median line, and
+        // the mean (24) lies on the upper whisker.
+        let buffer = render_plot(&[10.0, 20.0, 20.0, 20.0, 50.0]);
+
+        // The whiskers run nearly the full width, so their row has the most plot cells.
+        let area = buffer.area;
+        let whisker_row = (area.top()..area.bottom())
+            .max_by_key(|&y| row_cells(&buffer, y).filter(|c| is_plot_cell(c)).count())
+            .unwrap();
+
+        let colors = plot_colors(row_cells(&buffer, whisker_row));
+        assert!(colors.contains(&MEDIAN_MARKER), "median hidden by whisker");
+        assert!(colors.contains(&MEAN_MARKER), "mean hidden by whisker");
+    }
 }
