@@ -76,10 +76,10 @@ pub fn render_box_plot_with_metrics_inside(
             .paint(move |ctx| {
                 if n >= 2 {
                     // Box (Q1 to Q3)
-                    draw_line(ctx, q1, -0.4, q3, -0.4, Color::White);
-                    draw_line(ctx, q1, 0.4, q3, 0.4, Color::White);
-                    draw_line(ctx, q1, -0.4, q1, 0.4, Color::White);
-                    draw_line(ctx, q3, -0.4, q3, 0.4, Color::White);
+                    draw_line(ctx, q1, -0.4, q3, -0.4, Color::Reset);
+                    draw_line(ctx, q1, 0.4, q3, 0.4, Color::Reset);
+                    draw_line(ctx, q1, -0.4, q1, 0.4, Color::Reset);
+                    draw_line(ctx, q3, -0.4, q3, 0.4, Color::Reset);
 
                     // Median
                     draw_line(ctx, med, -0.4, med, 0.4, Color::Yellow);
@@ -88,12 +88,12 @@ pub fn render_box_plot_with_metrics_inside(
                     draw_line(ctx, mean, -0.4, mean, 0.4, Color::Cyan);
 
                     // Whiskers
-                    draw_line(ctx, min_val, 0.0, q1, 0.0, Color::White);
-                    draw_line(ctx, q3, 0.0, max_val, 0.0, Color::White);
+                    draw_line(ctx, min_val, 0.0, q1, 0.0, Color::Reset);
+                    draw_line(ctx, q3, 0.0, max_val, 0.0, Color::Reset);
 
                     // Whisker caps
-                    draw_line(ctx, min_val, -0.2, min_val, 0.2, Color::White);
-                    draw_line(ctx, max_val, -0.2, max_val, 0.2, Color::White);
+                    draw_line(ctx, min_val, -0.2, min_val, 0.2, Color::Reset);
+                    draw_line(ctx, max_val, -0.2, max_val, 0.2, Color::Reset);
                 } else {
                     // Single sample: just mark the point
                     draw_line(ctx, med, -0.4, med, 0.4, Color::Yellow);
@@ -481,4 +481,32 @@ pub fn draw_charts(area: Rect, f: &mut Frame, state: &UiState) {
         .max(max_ul as u64);
 
     f.render_widget(ul_chart, ul_layout[1]);
+}
+
+#[test]
+fn latency_plot_uses_terminal_foreground_and_colored_markers() {
+    use ratatui::{backend::TestBackend, Terminal};
+    use std::collections::HashSet;
+
+    let mut terminal = Terminal::new(TestBackend::new(48, 10)).unwrap();
+    let samples = [10.0, 15.0, 20.0, 30.0, 50.0];
+    let frame = terminal
+        .draw(|f| {
+            let title = Line::default();
+            render_box_plot_with_metrics_inside(f, f.area(), &samples, title, None, None, None);
+        })
+        .unwrap();
+
+    // Only the plot uses Braille dots. The border and labels also use the default color.
+    let colors: HashSet<_> = frame
+        .buffer
+        .content()
+        .iter()
+        .filter(|cell| matches!(cell.symbol().chars().next(), Some('\u{2801}'..='\u{28ff}')))
+        .map(|cell| cell.fg)
+        .collect();
+    assert_eq!(
+        colors,
+        HashSet::from([Color::Reset, Color::Yellow, Color::Cyan])
+    );
 }
